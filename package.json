@@ -1,6 +1,6 @@
 {
   "name": "bb-plugin-bbot",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "type": "module",
   "keywords": [
     "bb-plugin",
@@ -22,7 +22,7 @@
     "name": "BBot",
     "description": "Get coding goals done and reviewed by a team of agents you can follow job by job.",
     "branding": {
-      "icon": "Bot"
+      "icon": "./icon.svg"
     },
     "server": "./server.ts",
     "app": "./app.tsx",
