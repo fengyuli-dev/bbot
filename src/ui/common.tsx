@@ -1,14 +1,26 @@
 // Shared frontend pieces: data hooks, status presentation, small controls.
-import { Fragment, createContext, useCallback, useEffect, useRef, useState } from "react";
+import { createContext, useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import type { ReactNode, SelectHTMLAttributes } from "react";
 import { useBbNavigate, useRealtime, useRpc } from "@get-bb/plugin-sdk/app";
 import { toast } from "sonner";
-import { CHANGED, awaitsUserReview, type Goal, type RpcContract, type Task, type TaskStatus } from "../contract";
+import { CHANGED, awaitsUserReview, type RpcContract, type Task, type TaskStatus } from "../contract";
 import { Icon } from "@/components/ui/icon";
 import { cn } from "@/lib/utils";
-import { approvalQuestionText, dependencySummary, plainWait, plainWithGoals, roleLabel, withoutGpuHours, withoutIds } from "./plain";
+import { withoutIds } from "./plain";
 import type { Attention } from "../attention";
-import { goalWord, jobWord, scheduleExpiry, subscribePeriodicRefresh } from "./attention-words";
+import {
+  anyRunning,
+  createVersionCheck,
+  goalWord,
+  jobWord,
+  scheduleExpiry,
+  schedulePictureRefresh,
+  STALLED_TOOLTIP,
+  stuckReasonFor,
+  subscribePeriodicRefresh,
+  VERSION_CHECK_MS,
+} from "./attention-words";
+import { LiveStore, visibleLiveSnapshot, type LiveSnapshot } from "./live-store";
 
 export const PANEL_PATH = "board";
 
@@ -39,56 +51,40 @@ export function useAskChief() {
 }
 
 /** Where the user answers a question: the lead of its open goal, or the Chief for anything else. */
-export type AnswerPlace = { key: string; label: string; threadId: string | null };
+export type AnswerPlace = { label: string; threadId: string | null };
 
-export function answerPlace(goalId: number | null | undefined, goals: readonly Goal[], chiefThreadId: string | null = null): AnswerPlace {
-  const goal = goalId == null ? undefined : goals.find((o) => o.id === goalId && o.status === "open" && o.leadThreadId);
-  return goal ? { key: `o${goal.id}`, label: goal.leadTitle, threadId: goal.leadThreadId } : { key: "chief", label: "Chief", threadId: chiefThreadId };
-}
-
-/** Links to the conversations where the user answers; several places are named one by one, never merged into one. */
-export function AnswerLinks({ places, sentence = false }: { places: AnswerPlace[]; sentence?: boolean }) {
+/** Link to the conversation where the user answers. */
+export function AnswerLink({ place, sentence = false }: { place: AnswerPlace; sentence?: boolean }) {
   const navigate = useBbNavigate();
   const askChief = useAskChief();
-  const unique = [...new Map(places.map((p) => [p.key, p])).values()].sort((a, b) => (a.key === "chief" ? 1 : 0) - (b.key === "chief" ? 1 : 0) || a.label.localeCompare(b.label));
-  if (!unique.length) return null;
-  const link = (p: AnswerPlace) => (
-    <button
-      key={p.key}
-      type="button"
-      className="inline cursor-pointer rounded-sm text-left font-medium text-warning-text underline decoration-warning/50 underline-offset-2 transition-colors hover:decoration-warning focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-      title={`Open the ${p.label} conversation`}
-      onClick={(e) => {
-        e.stopPropagation();
-        if (p.threadId) navigate.toThread(p.threadId, { split: true });
-        else askChief();
-      }}
-    >
-      {p.label}
-    </button>
-  );
-  const answer = sentence ? "Answer" : "answer";
-  if (unique.length === 1) return <>{answer} in {link(unique[0] as AnswerPlace)}</>;
   return (
     <>
-      {answer} in{" "}
-      {unique.map((p, i) => (
-        <Fragment key={p.key}>
-          {i ? ", " : ""}
-          {link(p)}
-        </Fragment>
-      ))}
+      {sentence ? "Answer" : "answer"} in{" "}
+      <button
+        type="button"
+        className="inline cursor-pointer rounded-sm text-left font-medium text-warning-text underline decoration-warning/50 underline-offset-2 transition-colors hover:decoration-warning focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+        title={`Open the ${place.label} conversation`}
+        onClick={(e) => {
+          e.stopPropagation();
+          if (place.threadId) navigate.toThread(place.threadId, { split: true });
+          else askChief();
+        }}
+      >
+        {place.label}
+      </button>
     </>
   );
 }
 
-export { actorLabel, approvalQuestionText, dependencySummary, feedText, plainWithGoals, roleLabel, withoutGpuHours, withoutIds } from "./plain";
+export { actorLabel, plainWithGoals, withoutGpuHours, withoutIds } from "./plain";
 
 export function useBoardRpc() {
   return useRpc<RpcContract>();
 }
 
 export interface LiveOptions {
+  /** Shared result key: the RPC name plus every argument that changes its result. */
+  cacheKey: string;
   /** Refetch on every board change (default). Off for costly views that poll instead. */
   realtime?: boolean;
   /** Also refetch on a timer so time-driven states stay fresh without board events. */
@@ -98,37 +94,41 @@ export interface LiveOptions {
 }
 
 const ignoreChange = () => {};
+const liveResults = new LiveStore(errorText);
 
-/** Fetch with `load`, refetch on every server change signal (and optional timer/focus). */
-export function useLive<T>(load: () => Promise<T>, deps: readonly unknown[], opts?: LiveOptions) {
-  const [data, setData] = useState<T | null>(null);
-  const [error, setError] = useState<string | null>(null);
+/** Warm a page's result before it mounts. A mounted page joins the same request. */
+export function preloadLive<T>(cacheKey: string, load: () => Promise<T>): void {
+  void liveResults.load(cacheKey, load);
+}
+
+/** Show the last result immediately, then refresh on mount and each server change signal. */
+export function useLive<T>(load: () => Promise<T>, deps: readonly unknown[], opts: LiveOptions) {
+  const cacheKey = opts.cacheKey;
   const loadRef = useRef(load);
   loadRef.current = load;
-  const seq = useRef(0);
+  const subscribe = useCallback((listener: () => void) => liveResults.subscribe(cacheKey, listener), [cacheKey]);
+  const cached = useSyncExternalStore(
+    subscribe,
+    () => liveResults.snapshot<T>(cacheKey),
+    () => liveResults.snapshot<T>(cacheKey),
+  );
+  const previous = useRef<LiveSnapshot<T> | null>(null);
+  const visible = visibleLiveSnapshot(cached, previous.current);
+  previous.current = visible;
+  const loadCurrent = useCallback(() => {
+    void liveResults.load(cacheKey, () => loadRef.current());
+  }, [cacheKey]);
   const refetch = useCallback(() => {
-    // Only the newest request may update state, so a slow, older response
-    // never overwrites fresher data.
-    const mine = ++seq.current;
-    loadRef.current().then(
-      (value) => {
-        if (mine !== seq.current) return;
-        setData(value);
-        setError(null);
-      },
-      (cause: unknown) => {
-        if (mine === seq.current) setError(errorText(cause));
-      },
-    );
-  }, []);
+    void liveResults.load(cacheKey, () => loadRef.current(), { queue: true });
+  }, [cacheKey]);
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  useEffect(refetch, deps);
-  useRealtime(CHANGED, opts?.realtime === false ? ignoreChange : refetch);
+  useEffect(() => loadCurrent(), [loadCurrent, ...deps]);
+  useRealtime(CHANGED, opts.realtime === false ? ignoreChange : refetch);
   useEffect(() => {
-    if (!opts?.pollMs && !opts?.refetchOnFocus) return;
+    if (!opts.pollMs && !opts.refetchOnFocus) return;
     return subscribePeriodicRefresh(refetch, opts);
-  }, [refetch, opts?.pollMs, opts?.refetchOnFocus]);
-  return { data, error, refetch };
+  }, [refetch, opts.pollMs, opts.refetchOnFocus]);
+  return { data: visible.data, error: visible.error, refetch };
 }
 
 export function errorText(cause: unknown): string {
@@ -149,16 +149,41 @@ export function pt(ms: number | null | undefined): string {
   return ms ? DATE_TIME.format(new Date(ms)) : "—";
 }
 
+const ATTENTION_POLL_MS = 60_000;
+const RUNNING_POLL_MS = 10_000;
+const checkVersion = createVersionCheck(() => performance.now(), () => document.hidden);
+
+/** The shared attention picture; refetched on board changes, when a version check finds a newer one, on a poll, and on window focus. */
+export function useAttentionLive() {
+  const rpc = useBoardRpc();
+  const [pollMs, setPollMs] = useState(ATTENTION_POLL_MS);
+  const live = useLive(() => rpc.call("attention", null), [], { cacheKey: "attention", pollMs, refetchOnFocus: true });
+  const running = live.data !== null && anyRunning(live.data);
+  useEffect(() => setPollMs(running ? RUNNING_POLL_MS : ATTENTION_POLL_MS), [running]);
+  const shown = useRef<string | undefined>(undefined);
+  shown.current = live.data?.version;
+  const { refetch } = live;
+  useEffect(() => schedulePictureRefresh(live.data, refetch), [live.data, refetch]);
+  const call = useRef(rpc.call);
+  call.current = rpc.call;
+  useEffect(() => {
+    const timer = window.setInterval(() => void checkVersion(() => call.current("attention_version", null), () => shown.current, refetch), VERSION_CHECK_MS);
+    return () => window.clearInterval(timer);
+  }, [refetch]);
+  return { ...live, names: JSON.stringify(live.data?.goals.map(g => [g.key, g.leadTitle])) };
+}
+
 // ---------------------------------------------------------------- status color only for meaning
 //
 // Use one palette across surfaces. Each status
-// chip is a light tint with dark same-hue text; cards never take a status color.
-//   you      amber    needs you                    dot #c76508, text #b45309
-//   blocked  red      failed or stalled            dot #ef4444, text #b91c1c
-//   active   green    running                      dot #059669, text #047857
-//   next     blue     waiting, up next, planned    dot #2563eb, text #1d4ed8
-//   done     gray     finished or idle             icon #71717a, dark text
-// Shades are one step darker than before only where needed for 4.5:1 text and 3:1 icons.
+// chip is a light tint with dark same-hue text in light mode and a darker tint with bright
+// same-hue text in dark mode; cards never take a status color.
+//   you      amber    needs you                    dot #c76508 / #f59e0b, text #b45309 / #fbbf24
+//   blocked  red      failed or stalled            dot #ef4444 / #f87171, text #b91c1c / #f87171
+//   active   green    running                      dot #059669 / #34d399, text #047857 / #34d399
+//   next     blue     waiting, up next, planned    dot #2563eb / #60a5fa, text #1d4ed8 / #60a5fa
+//   done     gray     finished or idle             icon #71717a / #a1a1aa, dark text
+// Shades meet 4.5:1 text and 3:1 icon contrast on BB's default light and dark themes.
 
 export const CONCEPT_A_VARS: Record<string, string> = {
   "--ca-page": "var(--surface-recessed)",
@@ -168,25 +193,25 @@ export const CONCEPT_A_VARS: Record<string, string> = {
   "--ca-well": "var(--surface-recessed-soft-solid, var(--surface-recessed))",
   "--ca-done-fill": "color-mix(in srgb, var(--secondary) 75%, var(--card))",
   "--ca-done-ink": "color-mix(in srgb, var(--foreground) 85%, var(--background))",
-  "--ca-done-icon": "#71717a",
-  "--ca-you": "#c76508",
-  "--ca-you-fill": "color-mix(in srgb, #f59e0b 6%, var(--card))",
-  "--ca-you-hover": "color-mix(in srgb, #f59e0b 10%, var(--card))",
-  "--ca-you-chip": "color-mix(in srgb, #f59e0b 10%, var(--card))",
-  "--ca-you-text": "#b45309",
+  "--ca-done-icon": "light-dark(#71717a, #a1a1aa)",
+  "--ca-you": "light-dark(#c76508, #f59e0b)",
+  "--ca-you-fill": "light-dark(color-mix(in srgb, #f59e0b 6%, var(--card)), color-mix(in srgb, #f59e0b 12%, var(--card)))",
+  "--ca-you-hover": "light-dark(color-mix(in srgb, #f59e0b 10%, var(--card)), color-mix(in srgb, #f59e0b 18%, var(--card)))",
+  "--ca-you-chip": "light-dark(color-mix(in srgb, #f59e0b 10%, var(--card)), color-mix(in srgb, #f59e0b 18%, var(--card)))",
+  "--ca-you-text": "light-dark(#b45309, #fbbf24)",
   "--ca-you-line": "color-mix(in srgb, #f59e0b 45%, var(--card))",
-  "--ca-stuck": "#ef4444",
-  "--ca-stuck-fill": "color-mix(in srgb, #ef4444 5%, var(--card))",
-  "--ca-stuck-hover": "color-mix(in srgb, #ef4444 9%, var(--card))",
-  "--ca-stuck-chip": "color-mix(in srgb, #ef4444 10%, var(--card))",
+  "--ca-stuck": "light-dark(#ef4444, #f87171)",
+  "--ca-stuck-fill": "light-dark(color-mix(in srgb, #ef4444 5%, var(--card)), color-mix(in srgb, #ef4444 12%, var(--card)))",
+  "--ca-stuck-hover": "light-dark(color-mix(in srgb, #ef4444 9%, var(--card)), color-mix(in srgb, #ef4444 18%, var(--card)))",
+  "--ca-stuck-chip": "light-dark(color-mix(in srgb, #ef4444 10%, var(--card)), color-mix(in srgb, #ef4444 18%, var(--card)))",
   "--ca-stuck-line": "color-mix(in srgb, #ef4444 40%, var(--card))",
-  "--ca-stuck-text": "#b91c1c",
-  "--ca-run": "#059669",
-  "--ca-run-fill": "color-mix(in srgb, #10b981 10%, var(--card))",
-  "--ca-run-text": "#047857",
-  "--ca-next": "#2563eb",
-  "--ca-next-fill": "color-mix(in srgb, #2563eb 10%, var(--card))",
-  "--ca-next-text": "#1d4ed8",
+  "--ca-stuck-text": "light-dark(#b91c1c, #f87171)",
+  "--ca-run": "light-dark(#059669, #34d399)",
+  "--ca-run-fill": "light-dark(color-mix(in srgb, #10b981 10%, var(--card)), color-mix(in srgb, #10b981 16%, var(--card)))",
+  "--ca-run-text": "light-dark(#047857, #34d399)",
+  "--ca-next": "light-dark(#2563eb, #60a5fa)",
+  "--ca-next-fill": "light-dark(color-mix(in srgb, #2563eb 10%, var(--card)), color-mix(in srgb, #60a5fa 16%, var(--card)))",
+  "--ca-next-text": "light-dark(#1d4ed8, #60a5fa)",
   "--ca-slate": "color-mix(in srgb, var(--foreground) 44%, var(--canvas))",
   "--ca-edge": "color-mix(in srgb, var(--subtle-foreground) 88%, var(--background))",
 };
@@ -354,7 +379,7 @@ const STATUS_TONE: Record<TaskStatus, Tone> = {
 /** The shared attention picture, provided by the Tasks page so cards and the dialog read one source. */
 export const AttentionPicture = createContext<Attention | null>(null);
 
-export const STALLED_TOOLTIP = "Taking longer than usual with no recent activity";
+export { STALLED_TOOLTIP } from "./attention-words";
 
 export interface TaskChip {
   tone: Tone;
@@ -364,7 +389,7 @@ export interface TaskChip {
 }
 
 /**
- * One state for a task on every surface (map card, dialog, thread Info). Goals use the goal's
+ * One state for a task on every surface (map card, dialog). Goals use the goal's
  * attention words (needs you, failed, stalled, running, waiting on X, idle, finished), never
  * the goal task's raw status; jobs use the job's attention state (failed wins over running),
  * else their stage word (Up next, Checking, Done). Null when nothing certain can be said yet
@@ -374,11 +399,14 @@ export function taskChip(task: Task, asks: UserAsks | undefined, a: Attention | 
   const tone = taskTone(task, asks);
   if (task.kind === "goal") {
     const g = goalWord(task.goalId, a, now);
-    if (g) return { tone: g.chipTone, label: g.label, glyph: g.glyph, title: g.state === "stalled" ? STALLED_TOOLTIP : undefined };
+    if (g) return { tone: g.chipTone, label: g.label, glyph: g.glyph, title: g.state === "stalled" ? (g.detail || STALLED_TOOLTIP) : undefined };
     if (!a || task.status === "running" || task.status === "review") return null;
   } else {
     const j = jobWord(task, a, tone === "you");
-    if (j) return { tone: j.chipTone, label: j.label, glyph: j.glyph, title: j.state === "stalled" ? STALLED_TOOLTIP : undefined };
+    if (j) {
+      const reason = j.state === "stalled" || j.state === "failed" ? stuckReasonFor(a, task.id) : null;
+      return { tone: j.chipTone, label: j.label, glyph: j.glyph, title: j.state === "stalled" ? (reason ?? STALLED_TOOLTIP) : (reason ?? undefined) };
+    }
     if (!a && (task.status === "running" || task.status === "review")) return null;
   }
   return { tone, label: tone === "you" ? "Needs you" : STATE_WORD[task.status], glyph: glyphFor(task.status, tone) };
@@ -427,52 +455,19 @@ export function StateChip({
   );
 }
 
-export function SectionHeading({
-  children,
-  count,
-  action,
-  className,
-}: {
-  children: ReactNode;
-  count?: number;
-  action?: ReactNode;
-  className?: string;
-}) {
+export function SectionHeading({ children }: { children: ReactNode }) {
   return (
-    <div className={cn("flex items-center gap-2", className)}>
+    <div className="flex items-center gap-2">
       <h2 className="flex items-center gap-1.5 text-[13.5px] font-semibold tracking-[-0.01em] text-foreground">
         <span>{children}</span>
-        {count !== undefined && count > 0 ? (
-          <span className="rounded-[4px] bg-surface-recessed px-1.5 py-0 text-[11px] font-medium leading-4 tabular-nums text-muted-foreground">
-            {count}
-          </span>
-        ) : null}
       </h2>
-      {action ? <div className="ml-auto flex items-center gap-2">{action}</div> : null}
     </div>
   );
 }
 
-export function LinkLegend({ dash, label }: { dash: string | undefined; label: string }) {
+export function Chip({ children }: { children: ReactNode }) {
   return (
-    <span className="inline-flex items-center gap-1.5 whitespace-nowrap text-[11.5px] text-foreground">
-      <svg width="16" height="8" aria-hidden>
-        <line x1="0" y1="4" x2="16" y2="4" stroke="var(--subtle-foreground)" strokeWidth="1.25" strokeDasharray={dash} />
-      </svg>
-      {label}
-    </span>
-  );
-}
-
-export function Chip({ children, className, title }: { children: ReactNode; className?: string; title?: string }) {
-  return (
-    <span
-      title={title}
-      className={cn(
-        "inline-flex items-center gap-1 rounded-[4px] border border-border-hairline bg-surface-recessed px-1.5 py-0.5 text-[12px] leading-4 text-muted-foreground",
-        className,
-      )}
-    >
+    <span className="inline-flex items-center gap-1 rounded-[4px] border border-border-hairline bg-surface-recessed px-1.5 py-0.5 text-[12px] leading-4 text-muted-foreground">
       {children}
     </span>
   );
@@ -494,14 +489,11 @@ export function NativeSelect({ className, ...props }: SelectHTMLAttributes<HTMLS
   );
 }
 
-export function Empty({ children, className }: { children: ReactNode; className?: string }) {
+export function Empty({ children }: { children: ReactNode }) {
   return (
     <div
       role="status"
-      className={cn(
-        "rounded-[5px] border border-dashed border-border bg-surface-recessed/40 px-4 py-4 text-center text-[13px] leading-5 text-muted-foreground",
-        className,
-      )}
+      className="rounded-[5px] border border-dashed border-border bg-surface-recessed/40 px-4 py-4 text-center text-[13px] leading-5 text-muted-foreground"
     >
       {children}
     </div>
@@ -517,83 +509,6 @@ export function ErrorLine({ error }: { error: string | null }) {
     >
       {withoutIds(error)}
     </p>
-  );
-}
-
-/** Describe the task's current activity or name where the user can review it, never showing raw internal IDs. */
-export function TaskActivityLine({
-  task,
-  running,
-  goals,
-  allTasks,
-}: {
-  task: Task;
-  running?: boolean;
-  goals?: readonly Goal[];
-  allTasks?: readonly Task[];
-}) {
-  let icon = "";
-  let text = "";
-  let tone = "text-muted-foreground";
-  if (task.status === "running") {
-    if (task.waitingOn) {
-      icon = "Clock";
-      text = `Waiting on ${plainWait(task.waitingOn) ?? "a check"}`;
-    } else if (task.kind === "goal") {
-      // Open tasks can be waiting. Only use the running mark when the goal chip agrees.
-      const open = task.childCount - task.childDone;
-      return (
-        <div className="flex min-w-0 items-start gap-1.5 text-[12px] leading-[17px] text-muted-foreground">
-          {running && open > 0 ? (
-            <StateGlyph kind="run" className="mt-[2px] size-3" />
-          ) : (
-            <Icon name="LayoutList" fallback="Circle" className="mt-[2px] size-3 shrink-0" />
-          )}
-          <span className="min-w-0">{task.childCount ? `${open} open task${open === 1 ? "" : "s"}` : "No tasks yet"}</span>
-        </div>
-      );
-    } else {
-      icon = "Loading";
-      text = "Running";
-    }
-    tone = TONE.active.text;
-  } else if (task.status === "needs_you") {
-    icon = "AlertCircle";
-    const held = task.heldBy ? `Waiting on ${plainWithGoals(task.heldBy, goals)}` : "Blocked";
-    const reason = task.attention ? withoutGpuHours(plainWithGoals(task.attention, goals)) : "";
-    text = [held, reason].filter(Boolean).join(" · ");
-    tone = TONE.blocked.text;
-  } else if (task.status === "ready") {
-    icon = "Clock";
-    text = task.blockedBy.length ? dependencySummary(task.blockedBy, allTasks, "Waiting on") : "Queued to start";
-  } else if (task.status === "review") {
-    icon = "CircleQuestion";
-    text = task.reviewerThreadId ? "Being checked" : "Waiting for review";
-    tone = TONE.active.text;
-  } else if (task.status === "done" && task.userOutcome) {
-    icon = "CircleCheck";
-    text = withoutGpuHours(plainWithGoals(task.userOutcome, goals));
-  } else if (task.status === "backlog" && task.blockedBy.length) {
-    icon = "Clock";
-    text = dependencySummary(task.blockedBy, allTasks, "After");
-  }
-  if (awaitsUserReview(task)) {
-    icon = "AlertCircle";
-    text = "Review the result" + (goals ? ` · answer in ${answerPlace(task.goalId, goals).label}` : "");
-    tone = TONE.you.text;
-  }
-  if (!text) return null;
-  return (
-    <div className={cn("flex min-w-0 items-start gap-1.5 text-[12px] leading-[17px]", tone)}>
-      <Icon
-        name={icon}
-        fallback="Circle"
-        className={cn("mt-[2px] size-3 shrink-0", icon === "Loading" && "animate-spin")}
-      />
-      <span className="line-clamp-2 min-w-0 break-words [overflow-wrap:anywhere]" title={text}>
-        {text}
-      </span>
-    </div>
   );
 }
 

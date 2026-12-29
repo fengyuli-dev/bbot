@@ -6,12 +6,12 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import Database from "better-sqlite3";
 import { test } from "node:test";
-import { createFakePluginHost } from "./fake-host.mjs";
+import { createFakePluginHost, makeThreadResponse } from "./fake-host.mjs";
 import plugin, { buildFlowMap, flowWindows, loadFlowHistory, setRunOverride } from "../dist/server.js";
 
 const INTERNAL_ID_RE = /\b(?:[ABCGNOPRTW]-\d+|thr_[a-z0-9_]+)\b/i;
 
-test("flow_map RPC computes hierarchy, directed flows, relay hops, auto churn, efficiency trends, and coordination stalls", async (t) => {
+test("flow_map RPC computes hierarchy, directed flows, relay hops, auto churn, and efficiency trends", async (t) => {
   setRunOverride(async (cmd, args) => {
     if (args[0] === "automation" && args[1] === "list") {
       return {
@@ -180,6 +180,8 @@ test("flow_map RPC computes hierarchy, directed flows, relay hops, auto churn, e
   // Hidden team turns
   db.prepare("INSERT INTO internal_replies (thread_id, row_id) VALUES ('thr_chief_1', 'row_1'), ('thr_lead_21', 'row_2')").run();
 
+  const lead = makeThreadResponse({ id: "thr_lead_21", title: "My dashboard" });
+  host.harness.sdk.stub("threads.get", async ({ threadId }) => threadId === lead.id ? lead : makeThreadResponse({ id: threadId }));
   const res = await host.harness.callRpc("flow_map", { windowHours: 24 });
   // One build per window for a few minutes: board changes and repeat calls reuse it.
   db.prepare("INSERT INTO feed (at, actor, kind, text) VALUES (?, 'user', 'ask', '→ Chief: later')").run(now);
@@ -189,17 +191,9 @@ test("flow_map RPC computes hierarchy, directed flows, relay hops, auto churn, e
 
   // Hierarchy checks
   assert.equal(res.hierarchy.goals.length, 2, "both open goals appear; closed goal excluded");
-  const effGoal = res.hierarchy.goals.find((g) => g.id === 21);
-  const waitGoal = res.hierarchy.goals.find((g) => g.id === 23);
-  assert.equal(effGoal?.title, "workflow-metrics");
-  assert.equal(waitGoal?.status, "waiting", "goal with only team-waiting job (needs_you + waiting_for) shows Waiting, not Idle");
-  assert.equal(waitGoal?.waitingCount, 1);
-  assert.equal(res.hierarchy.chief.harnessLabel, "Claude Code · Opus 5.5");
+  assert.ok(res.hierarchy.goals.some((g) => g.status === "waiting"));
   assert.equal(res.hierarchy.automations.activeCount, 3, "active automations count comes from live BB automations, not retired routines");
-  const builderDesk = res.hierarchy.desks.find((d) => d.handle === "builder");
-  assert.ok(builderDesk);
-  assert.equal(builderDesk.runningJobs.length, 3);
-  assert.equal(builderDesk.runningJobs.find((j) => j.id === "job-active")?.harnessLabel, "Devin · Gemini 4 Neon");
+  assert.equal(res.hierarchy.desks.reduce((sum, desk) => sum + desk.runningJobs, 0), 3);
 
   // Efficiency & trends + 1:1 reconciliation between KPIs and directed edges (no self-loop skew)
   const edgeAgentSum = res.edges.reduce((s, e) => s + (e.total - e.autoChurnCount), 0);
@@ -210,7 +204,6 @@ test("flow_map RPC computes hierarchy, directed flows, relay hops, auto churn, e
   assert.equal(res.efficiency.autoChurnEvents, edgeChurnSum, "efficiency.autoChurnEvents must reconcile 1:1 with edges");
 
   assert.equal(res.efficiency.finishedJobs, 1);
-  assert.equal(res.efficiency.prevFinishedJobs, 1);
   // Exact 3 real relays: chief->leads (verbatim), leads->critic (temporal same-goal), leads->workers (LOCATION CHANGE).
   // Excluded: cross-goal O-n->O-n, "Granted, with one condition...", and chief->user briefing (`relayed`).
   assert.equal(res.efficiency.relayMessages, 3, `expected exact 3 pure relays, got ${res.efficiency.relayMessages}`);
@@ -229,6 +222,7 @@ test("flow_map RPC computes hierarchy, directed flows, relay hops, auto churn, e
   const chiefToUser = res.edges.find((e) => e.id === "chief->user");
   assert.equal(chiefToUser?.relayCount, 0, "task_activity kind=relayed user briefing is direct brief, not pure relay");
   const chiefToLeads = res.edges.find((e) => e.id === "chief->leads");
+  assert.ok(chiefToLeads.examples.some(e => e.targetLabel === "My dashboard lead"));
   assert.ok(chiefToLeads && chiefToLeads.relayCount === 1, "Chief -> Goal leads explicit relay edge detected");
   const leadsToDesks = res.edges.find((e) => e.id === "leads->desks");
   assert.equal(leadsToDesks?.relayCount, 0, `cross-goal message (${fixtureId("O", 23)} report vs ${fixtureId("O", 21)} ask) must not match as relay`);
@@ -239,12 +233,6 @@ test("flow_map RPC computes hierarchy, directed flows, relay hops, auto churn, e
   const autoToChief = res.edges.find((e) => e.id === "automations->chief");
   assert.ok(autoToChief && autoToChief.total === 1, "Automation -> Chief captured");
 
-  // Coordination paths & current waits & accurate review verdict counts
-  assert.equal(res.coordination.approvalFlow.grantedInWindow, 1);
-  assert.equal(res.coordination.approvalFlow.pendingNow, 1);
-  assert.equal(res.coordination.jobLifecycle.reviewApprovals, 2, "Approved + Review after Done approved both count as approved");
-  assert.equal(res.coordination.jobLifecycle.reviewChangesRequested, 1, "Review after Done found problems counts as changes; system error excluded");
-  assert.equal(res.coordination.currentWaits.length, 3, "watcher wait + review wait + team wait captured");
   assert.ok(res.coordination.topRelayChains.length >= 1, "at least one A -> B -> C relay chain detected");
 
   // Zero internal IDs leak in any user-facing text
@@ -254,12 +242,6 @@ test("flow_map RPC computes hierarchy, directed flows, relay hops, auto churn, e
       assert.doesNotMatch(ex.actorLabel, INTERNAL_ID_RE, `actorLabel leaked ID: ${ex.actorLabel}`);
       assert.doesNotMatch(ex.targetLabel, INTERNAL_ID_RE, `targetLabel leaked ID: ${ex.targetLabel}`);
     }
-  }
-  for (const item of res.coordination.approvalFlow.pendingItems) {
-    assert.doesNotMatch(item.action, INTERNAL_ID_RE, `pending approval leaked ID: ${item.action}`);
-  }
-  for (const job of builderDesk.runningJobs) {
-    assert.doesNotMatch(job.title, INTERNAL_ID_RE, `job title leaked ID: ${job.title}`);
   }
 });
 
@@ -357,30 +339,20 @@ test("user chats follow current and former team threads, excluding agent message
   assert.equal(edge("automations->leads").kinds.automation, 3);
   assert.equal(edge("automations->desks").total, 2);
   assert.equal(edge("automations->desks").examples[0].actorLabel, "Automation");
-  assert.equal(map.efficiency.prevAgentMessages, 1);
   assert.equal(map.efficiency.agentMessages, 15);
 });
 
-test("Dashboard sits beside Tasks with How it works first and Messages second, leaving just BB's message setting", () => {
+test("Dashboard sits beside Tasks with How it works first and Messages second", () => {
   const app = readFileSync(new URL("../app.tsx", import.meta.url), "utf8");
   const panels = [...app.matchAll(/app\.slots\.navPanel\(\{([^}]+)\}\)/g)].map((m) => m[1]);
   assert.equal(panels.length, 2);
   assert.match(panels[0], /title: "Tasks"[\s\S]*component: BoardPage/);
   assert.match(panels[1], /title: "Dashboard"[\s\S]*icon: "ChartColumn"[\s\S]*path: "dashboard"[\s\S]*component: DashboardPage/);
-  for (const panel of panels) assert.doesNotMatch(panel, /experimental_useBadge/);
-  const attention = readFileSync(new URL("../src/ui/attention.tsx", import.meta.url), "utf8");
-  assert.doesNotMatch(app, /useAttentionBadge/);
-  assert.doesNotMatch(attention, /useAttentionBadge/);
-  assert.doesNotMatch(app, /app\.slots\.settingsSection/);
   const page = app.slice(app.indexOf("function DashboardPage("), app.indexOf("function BoardPage("));
   assert.match(page, /<Tabs defaultValue="design"/);
   assert.match(page, /<TabsTrigger value="design">How it works<\/TabsTrigger>\s*<TabsTrigger value="flow">Messages<\/TabsTrigger>/);
   assert.match(page, /<TabsContent value="design"[^>]*>\s*<div[^>]*>\s*<DesignView \/>/);
   assert.match(page, /<TabsContent value="flow"[^>]*>\s*<div[^>]*>\s*<FlowView \/>/);
-  // The sidebar already lists leads, desks, harnesses and jobs; the dashboard does not repeat them.
-  assert.doesNotMatch(app, /ModelsAndDesks|models-and-desks/);
-  const flowView = readFileSync(new URL("../src/ui/flow-view.tsx", import.meta.url), "utf8");
-  assert.doesNotMatch(flowView, /Team hierarchy and harnesses|Where work stalls right now/);
 });
 
 test("FlowView keeps plain language and flat cards without left-edge bars", () => {

@@ -41,7 +41,6 @@ export const flowExampleSchema = z.object({
   kind: z.enum(FLOW_EVENT_KINDS),
   category: z.enum(FLOW_CATEGORIES),
   isRelay: z.boolean(),
-  isAutoChurn: z.boolean(),
   actorLabel: z.string(),
   targetLabel: z.string(),
   text: z.string(),
@@ -66,70 +65,29 @@ export const flowEdgeSchema = z.object({
 export type FlowEdge = z.infer<typeof flowEdgeSchema>;
 
 export const flowRelayChainSchema = z.object({
-  path: z.array(z.enum(FLOW_ROLES)),
   label: z.string(),
   count: z.number(),
 });
 export type FlowRelayChain = z.infer<typeof flowRelayChainSchema>;
 
-export const flowHierarchyJobSchema = z.object({
-  id: z.string(),
-  title: z.string(),
-  goalTitle: z.string(),
-  status: z.enum(["running", "review", "needs_you"]),
-  waitingOn: z.string().nullable(),
-  harnessLabel: z.string(),
-  threadId: z.string().nullable(),
-});
-export type FlowHierarchyJob = z.infer<typeof flowHierarchyJobSchema>;
-
-export const flowHierarchyGoalSchema = z.object({
-  id: z.number(),
-  title: z.string(),
-  leadThreadId: z.string().nullable(),
-  harnessLabel: z.string(),
-  status: z.enum(["running", "waiting", "needs_you", "idle"]),
-  runningCount: z.number(),
-  reviewCount: z.number(),
-  waitingCount: z.number(),
-  holdReason: z.string().nullable(),
-});
-export type FlowHierarchyGoal = z.infer<typeof flowHierarchyGoalSchema>;
-
-export const flowHierarchyDeskSchema = z.object({
-  handle: z.string(),
-  name: z.string(),
-  deskThreadId: z.string().nullable(),
-  harnessLabel: z.string(),
-  runningJobs: z.array(flowHierarchyJobSchema),
-});
-export type FlowHierarchyDesk = z.infer<typeof flowHierarchyDeskSchema>;
-
 export const flowHierarchySchema = z.object({
   chief: z.object({
-    threadId: z.string().nullable(),
-    harnessLabel: z.string(),
     runningDirectJobs: z.number(),
-    inboxCount: z.number(),
   }),
-  goals: z.array(flowHierarchyGoalSchema),
-  desks: z.array(flowHierarchyDeskSchema),
+  goals: z.array(z.object({ status: z.enum(["running", "waiting", "needs_you", "idle"]) })),
+  desks: z.array(z.object({ runningJobs: z.number() })),
   automations: z.object({
     activeCount: z.number(),
-    eventsInWindow: z.number(),
   }),
 });
 export type FlowHierarchy = z.infer<typeof flowHierarchySchema>;
 
 export const flowEfficiencySchema = z.object({
   finishedJobs: z.number(),
-  prevFinishedJobs: z.number(),
   agentMessages: z.number(),
-  prevAgentMessages: z.number(),
   messagesPerFinishedJob: z.number().nullable(),
   prevMessagesPerFinishedJob: z.number().nullable(),
   relayMessages: z.number(),
-  prevRelayMessages: z.number(),
   relaySharePct: z.number(),
   prevRelaySharePct: z.number().nullable(),
   avgHopsUserToWorker: z.number().nullable(),
@@ -141,61 +99,14 @@ export const flowEfficiencySchema = z.object({
     threePlusHops: z.number(),
   }),
   autoChurnEvents: z.number(),
-  prevAutoChurnEvents: z.number(),
   autoChurnSharePct: z.number(),
   prevAutoChurnSharePct: z.number().nullable(),
-  autoChurnPerFinishedJob: z.number().nullable(),
-  prevAutoChurnPerFinishedJob: z.number().nullable(),
   hiddenTeamTurns: z.number(),
   hiddenTeamThreads: z.number(),
 });
 export type FlowEfficiency = z.infer<typeof flowEfficiencySchema>;
 
-export const flowCurrentWaitSchema = z.object({
-  taskId: z.string(),
-  title: z.string(),
-  goalTitle: z.string(),
-  owner: z.string(),
-  waitKind: z.enum(["watcher", "team", "user", "review", "dependency", "queue"]),
-  waitingOn: z.string(),
-  since: z.number(),
-  durationMs: z.number(),
-});
-export type FlowCurrentWait = z.infer<typeof flowCurrentWaitSchema>;
-
 export const flowCoordinationSchema = z.object({
-  jobLifecycle: z.object({
-    createdInWindow: z.number(),
-    startedInWindow: z.number(),
-    reviewedInWindow: z.number(),
-    finishedInWindow: z.number(),
-    nowPlanned: z.number(),
-    nowRunning: z.number(),
-    nowInReview: z.number(),
-    nowNeedsYou: z.number(),
-    reviewApprovals: z.number(),
-    reviewChangesRequested: z.number(),
-    medianStartWaitMs: z.number().nullable(),
-    medianRunMs: z.number().nullable(),
-  }),
-  approvalFlow: z.object({
-    requestedInWindow: z.number(),
-    pendingNow: z.number(),
-    grantedInWindow: z.number(),
-    deniedInWindow: z.number(),
-    withdrawnInWindow: z.number(),
-    medianDecisionMs: z.number().nullable(),
-    pendingItems: z.array(
-      z.object({
-        requesterLabel: z.string(),
-        action: z.string(),
-        taskId: z.string().nullable(),
-        taskTitle: z.string().nullable(),
-        createdAt: z.number(),
-      }),
-    ),
-  }),
-  currentWaits: z.array(flowCurrentWaitSchema),
   topRelayChains: z.array(flowRelayChainSchema),
 });
 export type FlowCoordination = z.infer<typeof flowCoordinationSchema>;
@@ -260,12 +171,10 @@ export const designMemberTimeSchema = z.object({
   avgMs: z.record(z.string(), z.number()),
   avgTotalMs: z.number(),
 });
-export type DesignMemberTime = z.infer<typeof designMemberTimeSchema>;
 
 export const designSchema = z.object({
   summary: z.object({
     timeSink: z.string(),
-    deviation: z.string(),
     better: z.array(z.object({ rule: z.string(), actual: z.string(), before: z.string().nullable() })),
     worse: z.array(z.object({ rule: z.string(), actual: z.string(), before: z.string().nullable() })),
   }),
@@ -305,9 +214,7 @@ export const designSchema = z.object({
   stops: z.object({
     takeaway: z.string(),
     runs: z.number(),
-    reviews: z.number(),
     stops: z.number(),
-    failures: z.number(),
     prevStops: z.number(),
     prevRuns: z.number(),
     harnesses: z.array(
@@ -329,7 +236,6 @@ export const designSchema = z.object({
     takeaway: z.string(),
     pauses: z.number(),
     pausesReturned: z.number(),
-    pausesForwarded: z.number(),
     medianCheckMs: z.number().nullable(),
     questionsToYou: z.number(),
     answered: z.number(),
@@ -349,8 +255,6 @@ export type Design = z.infer<typeof designSchema>;
 export const flowMapSchema = z.object({
   now: z.number(),
   windowHours: z.number(),
-  windowStart: z.number(),
-  prevWindowStart: z.number(),
   hierarchy: flowHierarchySchema,
   efficiency: flowEfficiencySchema,
   edges: z.array(flowEdgeSchema),

@@ -20,6 +20,22 @@ export const PAUSE_REMINDER_MIGRATIONS = [
   `ALTER TABLE pause_reviews ADD COLUMN reminded_at INTEGER`,
 ];
 
+// A stopped task can reopen. Keep its earlier grants as history, without
+// reviving them or changing the user's recorded decision.
+export const AUTHORITY_MIGRATIONS = [
+  `CREATE TABLE pause_briefs (
+    id INTEGER PRIMARY KEY, pause_id INTEGER NOT NULL, requested_at INTEGER NOT NULL,
+    user_row_id TEXT, turn_id TEXT, settled_at INTEGER
+  );
+  CREATE UNIQUE INDEX pause_presenting ON pause_briefs(pause_id) WHERE settled_at IS NULL`,
+  `CREATE TABLE approval_ends (
+    approval_id INTEGER PRIMARY KEY, ended_at INTEGER NOT NULL, replaced_by INTEGER
+  )`,
+  `CREATE TABLE approval_authority_records (
+    approval_id INTEGER PRIMARY KEY, recorded_at INTEGER NOT NULL
+  )`,
+];
+
 export const REVIEW_MS = 15 * 60_000;
 /** After the user writes in a conversation with an open question and no answer is recorded this long, remind the asker. */
 export const ANSWER_REMINDER_MS = 10 * 60_000;

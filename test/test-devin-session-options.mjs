@@ -75,7 +75,7 @@ test("new acp-devin desks, jobs, and reviews pass sessionOptions mode=bypass; no
   assert.deepEqual(workerSpawn.sessionOptions, { mode: "bypass" });
 
   const workerId = threads.get(`thr_${spawns.indexOf(workerSpawn) + 1}`).id;
-  await ok(["done", "--summary", "Done.", "--for-user", "Finished the test job."], workerId);
+  await ok(["done", "--summary", "Verified devin session options in test.", "--for-user", "Finished the test job."], workerId);
   const reviewSpawn = spawns.find((s) => s.pluginMetadata?.taskId === "devin-job" && s.pluginMetadata?.role === "reviewer");
   assert.ok(reviewSpawn, "expected devin reviewer spawn");
   assert.equal(reviewSpawn.providerId, "acp-devin");

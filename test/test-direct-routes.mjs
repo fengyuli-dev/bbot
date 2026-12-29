@@ -1,11 +1,11 @@
 import { fixtureId } from "./fixture-id.mjs";
-import { withReview } from "./review-fixture.mjs";
+import { bootTeam } from "./team-fixture.mjs";
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
-import { createFakePluginHost, makeThreadResponse } from "./fake-host.mjs";
+import { makeThreadResponse } from "./fake-host.mjs";
 
 process.env.BB_TEAM_IDLE_RECHECK_MS = "20";
 process.env.BB_TEAM_CRITIC_URGENT_MS = "5000";
@@ -16,66 +16,7 @@ const settle = (ms = 60) => new Promise((resolve) => setTimeout(resolve, ms));
 const text = (m) => m.input.map((b) => b.text).join("\n");
 
 async function boot(t, { workspaceRoot } = {}) {
-  const threads = new Map();
-  const sent = [];
-  let n = 0;
-  let host = createFakePluginHost({
-    pluginId: "bbot",
-    sdk: {
-      projects: {
-        list: async () => [{ id: "proj_test", name: "Workspace", sources: workspaceRoot ? [{ path: workspaceRoot, isDefault: true }] : [] }],
-      },
-      providers: { list: async () => [] },
-      threads: {
-        get: async ({ threadId }) => {
-          const thread = threads.get(threadId);
-          if (!thread) throw Object.assign(new Error("missing"), { status: 404 });
-          return thread;
-        },
-        spawn: async (payload) => {
-          const thread = makeThreadResponse({ id: `thr_s${++n}`, status: "idle", title: payload.title });
-          threads.set(thread.id, thread);
-          return thread;
-        },
-        send: async (message) => {
-          sent.push({ ...message, at: Date.now() });
-        },
-        update: async () => {},
-        archive: async () => {},
-        stop: async () => {},
-        events: { list: async () => [] },
-        timeline: async () => ({ rows: [], timelinePage: { olderCursor: null } }),
-        promptHistory: async () => [],
-        queuedMessages: { list: async () => [], delete: async () => {} },
-      },
-    },
-  });
-  t.after(async () => host.harness.lifecycle.dispose());
-  await plugin(host.bb);
-  const db = host.bb.storage.database();
-  for (const [key, id] of [["chiefThreadId", "thr_chief"], ["relayThreadId", "thr_relay"]]) {
-    threads.set(id, makeThreadResponse({ id, status: "idle" }));
-    db.prepare("INSERT INTO strings (key, value) VALUES (?, ?)").run(key, id);
-  }
-  host = await host.harness.lifecycle.reload(plugin);
-  const live = host.bb.storage.database();
-  live.prepare("UPDATE meta SET value = 0 WHERE key = 'chiefStale'").run();
-  const cli = (argv, threadId) => withReview(host, argv, { threadId, projectId: "proj_test" });
-  const ok = async (argv, threadId) => {
-    const result = await cli(argv, threadId);
-    assert.equal(result.exitCode, 0, result.stderr);
-    return result.stdout;
-  };
-  const row = (id) => live.prepare("SELECT * FROM tasks WHERE id = ?").get(id);
-  const run = (id, thread, review = "none") => {
-    live.prepare(`UPDATE tasks SET status = 'running', review_mode = ?, thread_id = ? WHERE id = ?`).run(review, thread, id);
-    threads.set(thread, makeThreadResponse({ id: thread, status: "active" }));
-  };
-  const desk = (handle, id) => {
-    threads.set(id, makeThreadResponse({ id, status: "idle" }));
-    live.prepare("UPDATE specialists SET desk_thread_id = ? WHERE handle = ?").run(id, handle);
-  };
-  return { host, threads, sent, live, cli, ok, row, run, desk };
+  return bootTeam(t, plugin, { root: workspaceRoot, emptyTimeline: true, idPrefix: "thr_s", sendTimestamp: true });
 }
 
 test("Row 5: any team thread sends info directly to any job without changing or resuming it, and jobs answer each other straight back", async (t) => {

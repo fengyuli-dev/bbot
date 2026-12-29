@@ -1,67 +1,24 @@
+import { bootTeam } from "./team-fixture.mjs";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { createFakePluginHost, makeThreadResponse } from "./fake-host.mjs";
+import { makeThreadResponse } from "./fake-host.mjs";
 import plugin, { setRunOverride } from "../dist/server.js";
 
 const settle = () => new Promise((resolve) => setTimeout(resolve, 50));
 const text = (m) => m.input.map((b) => b.text).join("\n");
 
 test("the plugin keeps non-production questions with the team", async (t) => {
-  const threads = new Map();
-  const spawned = [];
-  const sent = [];
-  let host = createFakePluginHost({
-    pluginId: "bbot",
-    sdk: {
-      projects: { list: async () => [{ id: "proj_test", name: "Workspace", sources: [{ path: tmpdir(), isDefault: true }] }] },
-      providers: { list: async () => [] },
-      threads: {
-        get: async ({ threadId }) => {
-          const thread = threads.get(threadId);
-          if (!thread) throw Object.assign(new Error("missing"), { status: 404 });
-          return thread;
-        },
-        spawn: async (payload) => {
-          const thread = makeThreadResponse({ id: `thr_${spawned.length + 1}`, status: "idle", title: payload.title });
-          spawned.push({ thread, ...payload });
-          threads.set(thread.id, thread);
-          return thread;
-        },
-        send: async (message) => { sent.push(message); },
-        update: async () => {},
-        archive: async () => {},
-        stop: async () => {},
-        events: { list: async () => [] },
-        timeline: async () => ({ rows: [] }),
-        promptHistory: async () => [],
-        queuedMessages: { list: async () => [], delete: async () => {} },
-      },
-    },
+  const { host, threads, sent, live, cli, ok } = await bootTeam(t, plugin, {
+    root: tmpdir(), review: false,
+    threadSdk: () => ({ timeline: async () => ({ rows: [] }) }),
   });
-  t.after(async () => host.harness.lifecycle.dispose());
-  await plugin(host.bb);
-  const db = host.bb.storage.database();
-  for (const [key, id] of [["chiefThreadId", "thr_chief"], ["relayThreadId", "thr_relay"]]) {
-    threads.set(id, makeThreadResponse({ id, status: "idle" }));
-    db.prepare("INSERT INTO strings (key, value) VALUES (?, ?)").run(key, id);
-  }
-  host = await host.harness.lifecycle.reload(plugin);
-  const live = host.bb.storage.database();
-  live.prepare("UPDATE meta SET value = 0 WHERE key = 'chiefStale'").run();
-  const cli = (argv, threadId) => host.harness.behavior.runCli(argv, { threadId, projectId: "proj_test" });
-  const ok = async (argv, threadId) => {
-    const result = await cli(argv, threadId);
-    assert.equal(result.exitCode, 0, result.stderr);
-    return result.stdout;
-  };
   const row = (id) => live.prepare("SELECT status, waiting_for, attention FROM tasks WHERE id = ?").get(id);
   const lastStatus = (id) => live.prepare("SELECT text FROM task_activity WHERE task_id = ? AND kind = 'status' ORDER BY id DESC LIMIT 1").get(id)?.text;
   const approvals = () => live.prepare("SELECT id, action, details, status FROM approvals ORDER BY id").all();
-  const notices = () => host.harness.inspection.realtimeSignals.filter((s) => s.channel === "notice");
   const run = (id, thread, extra = {}) => {
     live.prepare(`UPDATE tasks SET status = 'running', thread_id = ?, review_mode = ? , worker_level = 'hard' WHERE id = ?`)
       .run(thread, extra.review ?? "none", id);
@@ -149,21 +106,19 @@ test("the plugin keeps non-production questions with the team", async (t) => {
   await allow(await proposal(["block", "--reason", "Need the cluster name"], "thr_logs"));
   assert.equal(row("logs").waiting_for, "the Chief");
 
-  // 5. A review that does not converge goes to the goal's lead, with no user notice, and the
+  // 5. A review that does not converge goes to the goal's lead, and the
   // lead may settle it.
   await ok(["add", "Candidate soak", "--name", "soak", "--for-user", "Soak the candidate."], "thr_chief");
   live.prepare("UPDATE tasks SET goal_id = ?, parent_id = ? WHERE id = 'soak'").run(goalId, `o-${goalId}`);
   run("soak", "thr_soak", { review: "agent" });
-  live.prepare("UPDATE tasks SET status = 'review', review_rounds = 2, summary = 'Soak passed' WHERE id = 'soak'").run();
-  const noticesBefore = notices().length;
+  live.prepare("UPDATE tasks SET status = 'review', review_rounds = 1, summary = 'Soak passed' WHERE id = 'soak'").run();
   const beforeReview = sent.length;
   await ok(["review", "soak", "--changes", "1. Missing the 95th percentile"], "thr_chief");
   await settle();
   assert.equal(row("soak").status, "needs_you");
   assert.equal(row("soak").waiting_for, `O-${goalId}'s lead`);
   assert.match(lastStatus("soak"), new RegExp(`Review → Waiting on O-${goalId}'s lead: Review did not converge$`));
-  assert.equal(notices().slice(noticesBefore).some((n) => /needs a decision/.test(n.payload.title)), false, "no 'needs a decision' notice for the user");
-  assert.ok(sent.slice(beforeReview).some((m) => m.threadId === lead && /soak[\s\S]*did not converge after 3 review rounds/.test(text(m))));
+  assert.ok(sent.slice(beforeReview).some((m) => m.threadId === lead && /soak[\s\S]*did not converge after 2 review rounds/.test(text(m))));
   await ok(["move", "soak", "done"], lead);
   assert.equal(row("soak").status, "done");
 

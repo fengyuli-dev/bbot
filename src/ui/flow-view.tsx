@@ -1,7 +1,6 @@
 // Messages tab on the bbot dashboard (the drill-down behind "How it works"):
 //   1. Efficiency signals vs the prior window (messages/job, pure relay share, user->worker hops, notice churn)
 //   2. Directed message flow diagram (who talks with whom, edge thickness = count, relay & notice churn highlighted, click edge for examples)
-// The live hierarchy and current waits were dropped: the sidebar and Tasks already show them.
 // Follows flat card layout (no colored left-edge bars, no gradients, no added shadows, UI sans, plain words, no internal IDs)
 // and adapts cleanly to both light and dark themes via CSS color-mix tokens.
 import { useId, useMemo, useState } from "react";
@@ -20,21 +19,22 @@ import {
   CONCEPT_A_VARS,
   PANEL_PATH,
   pt,
+  useAttentionLive,
   useBoardRpc,
   useLive,
 } from "./common";
 
-import { BoardHeader, Details, Metric } from "./dashboard";
+import { BoardHeader, Details, fmtCount, Metric } from "./dashboard";
 
-const ROLE_META: Record<FlowRole, { label: string; x: number; y: number; sub: string }> = {
-  user: { label: "You", x: 98, y: 122, sub: "Chats & approvals" },
-  automations: { label: "Automations", x: 98, y: 314, sub: "Scheduled runs" },
-  chief: { label: "Chief", x: 314, y: 122, sub: "Routes & briefs" },
-  leads: { label: "Goal leads", x: 314, y: 314, sub: "One per open goal" },
-  desks: { label: "Member desks", x: 548, y: 122, sub: "Specialist roles" },
-  workers: { label: "Job workers", x: 548, y: 314, sub: "Active job threads" },
-  critic: { label: "@critic", x: 782, y: 122, sub: "Reviews & checks" },
-  board: { label: "Board & Watchers", x: 782, y: 314, sub: "Status & wait polls" },
+const ROLE_META: Record<FlowRole, { label: string; x: number; y: number }> = {
+  user: { label: "You", x: 98, y: 122 },
+  automations: { label: "Automations", x: 98, y: 314 },
+  chief: { label: "Chief", x: 314, y: 122 },
+  leads: { label: "Goal leads", x: 314, y: 314 },
+  desks: { label: "Member desks", x: 548, y: 122 },
+  workers: { label: "Job workers", x: 548, y: 314 },
+  critic: { label: "@critic", x: 782, y: 122 },
+  board: { label: "Board & Watchers", x: 782, y: 314 },
 };
 
 const NODE_W = 150;
@@ -44,57 +44,26 @@ const PRIMARY_EDGE_LIMIT = 7;
 /** Adaptive semantic tokens that maintain >= 4.5:1 contrast in both light and dark BB themes. */
 const FLOW_VARS: Record<string, string> = {
   ...CONCEPT_A_VARS,
-  "--fm-direct": "#2563eb",
-  "--fm-direct-text": "light-dark(var(--ca-next-text), var(--foreground))",
-  "--fm-direct-fill": "color-mix(in srgb, #2563eb 10%, var(--card))",
-  "--fm-direct-line": "color-mix(in srgb, #2563eb 38%, var(--border))",
-  "--fm-relay": "#c76508",
-  "--fm-relay-text": "color-mix(in srgb, #d97706 72%, var(--foreground))",
-  "--fm-relay-fill": "color-mix(in srgb, #f59e0b 12%, var(--card))",
-  "--fm-relay-line": "color-mix(in srgb, #f59e0b 45%, var(--border))",
-  "--fm-churn": "#dc2626",
-  "--fm-churn-text": "color-mix(in srgb, #dc2626 72%, var(--foreground))",
-  "--fm-churn-fill": "color-mix(in srgb, #ef4444 10%, var(--card))",
-  "--fm-churn-line": "color-mix(in srgb, #ef4444 40%, var(--border))",
-  "--fm-oversight": "#059669",
-  "--fm-oversight-text": "color-mix(in srgb, #059669 72%, var(--foreground))",
-  "--fm-oversight-fill": "color-mix(in srgb, #10b981 11%, var(--card))",
-  "--fm-oversight-line": "color-mix(in srgb, #10b981 40%, var(--border))",
+  "--fm-direct": "var(--ca-next)",
+  "--fm-direct-text": "var(--ca-next-text)",
+  "--fm-direct-fill": "var(--ca-next-fill)",
+  "--fm-relay": "var(--ca-you)",
+  "--fm-relay-text": "var(--ca-you-text)",
+  "--fm-relay-fill": "var(--ca-you-chip)",
+  "--fm-relay-line": "var(--ca-you-line)",
+  "--fm-churn": "var(--ca-stuck)",
+  "--fm-churn-text": "var(--ca-stuck-text)",
+  "--fm-churn-fill": "var(--ca-stuck-chip)",
+  "--fm-oversight": "var(--ca-run)",
+  "--fm-oversight-text": "var(--ca-run-text)",
+  "--fm-oversight-fill": "var(--ca-run-fill)",
 };
 
-const CATEGORY_META: Record<
-  FlowCategory,
-  { label: string; stroke: string; text: string; fill: string; border: string; dashed?: boolean }
-> = {
-  direct: {
-    label: "Direct messages",
-    stroke: "var(--fm-direct)",
-    text: "var(--fm-direct-text)",
-    fill: "var(--fm-direct-fill)",
-    border: "var(--fm-direct-line)",
-  },
-  relay: {
-    label: "Relay hops",
-    stroke: "var(--fm-relay)",
-    text: "var(--fm-relay-text)",
-    fill: "var(--fm-relay-fill)",
-    border: "var(--fm-relay-line)",
-  },
-  auto_churn: {
-    label: "Automatic notices",
-    stroke: "var(--fm-churn)",
-    text: "var(--fm-churn-text)",
-    fill: "var(--fm-churn-fill)",
-    border: "var(--fm-churn-line)",
-    dashed: true,
-  },
-  oversight: {
-    label: "Reviews & approvals",
-    stroke: "var(--fm-oversight)",
-    text: "var(--fm-oversight-text)",
-    fill: "var(--fm-oversight-fill)",
-    border: "var(--fm-oversight-line)",
-  },
+const CATEGORY_META: Record<FlowCategory, { stroke: string; text: string; fill: string; dashed?: boolean }> = {
+  direct: { stroke: "var(--fm-direct)", text: "var(--fm-direct-text)", fill: "var(--fm-direct-fill)" },
+  relay: { stroke: "var(--fm-relay)", text: "var(--fm-relay-text)", fill: "var(--fm-relay-fill)" },
+  auto_churn: { stroke: "var(--fm-churn)", text: "var(--fm-churn-text)", fill: "var(--fm-churn-fill)", dashed: true },
+  oversight: { stroke: "var(--fm-oversight)", text: "var(--fm-oversight-text)", fill: "var(--fm-oversight-fill)" },
 };
 
 const KIND_LABEL: Record<string, string> = {
@@ -112,44 +81,36 @@ const KIND_LABEL: Record<string, string> = {
   create: "Job start",
 };
 
-function fmtCount(n: number): string {
-  return n >= 1000 ? `${(n / 1000).toFixed(n >= 10_000 ? 0 : 1)}k` : String(n);
-}
-
 function trendBadge(
   current: number | null,
   previous: number | null,
-  opts: { unit: "pct" | "points" | "raw"; lowerIsBetter?: boolean; windowShort: string },
+  unit: "pct" | "points" | "raw",
+  windowShort: string,
 ): { text: string; tone: "good" | "bad" | "neutral" } | null {
   if (current === null || previous === null) return null;
   const diff = current - previous;
-  const lowerGood = opts.lowerIsBetter ?? true;
-  if (opts.unit === "points") {
+  if (unit === "points") {
     const rounded = Math.round(diff * 10) / 10;
-    if (Math.abs(rounded) < 0.2) return { text: `flat vs prior ${opts.windowShort}`, tone: "neutral" };
-    const improved = lowerGood ? rounded < 0 : rounded > 0;
-    const abs = Math.abs(rounded).toFixed(1);
+    if (Math.abs(rounded) < 0.2) return { text: `flat vs prior ${windowShort}`, tone: "neutral" };
     return {
-      text: `${rounded < 0 ? "down" : "up"} ${abs} percentage points vs prior ${opts.windowShort}`,
-      tone: improved ? "good" : "bad",
+      text: `${rounded < 0 ? "down" : "up"} ${Math.abs(rounded).toFixed(1)} percentage points vs prior ${windowShort}`,
+      tone: rounded < 0 ? "good" : "bad",
     };
   }
-  if (opts.unit === "raw") {
+  if (unit === "raw") {
     const rounded = Math.round(diff * 100) / 100;
-    if (Math.abs(rounded) < 0.05) return { text: `flat vs prior ${opts.windowShort}`, tone: "neutral" };
-    const improved = lowerGood ? rounded < 0 : rounded > 0;
+    if (Math.abs(rounded) < 0.05) return { text: `flat vs prior ${windowShort}`, tone: "neutral" };
     return {
-      text: `${rounded > 0 ? "+" : ""}${rounded.toFixed(2)} vs prior ${opts.windowShort}`,
-      tone: improved ? "good" : "bad",
+      text: `${rounded > 0 ? "+" : ""}${rounded.toFixed(2)} vs prior ${windowShort}`,
+      tone: rounded < 0 ? "good" : "bad",
     };
   }
   if (previous === 0) return null;
   const pctChange = Math.round((diff / previous) * 100);
-  if (Math.abs(pctChange) < 2) return { text: `flat vs prior ${opts.windowShort}`, tone: "neutral" };
-  const improved = lowerGood ? pctChange < 0 : pctChange > 0;
+  if (Math.abs(pctChange) < 2) return { text: `flat vs prior ${windowShort}`, tone: "neutral" };
   return {
-    text: `${pctChange > 0 ? "+" : ""}${pctChange}% vs prior ${opts.windowShort}`,
-    tone: improved ? "good" : "bad",
+    text: `${pctChange > 0 ? "+" : ""}${pctChange}% vs prior ${windowShort}`,
+    tone: pctChange < 0 ? "good" : "bad",
   };
 }
 
@@ -207,6 +168,7 @@ function edgeGeometry(from: FlowRole, to: FlowRole, hasReverse: boolean) {
 
 export function FlowView() {
   const rpc = useBoardRpc();
+  const { names } = useAttentionLive();
   const navigate = useBbNavigate();
   const [windowHours, setWindowHours] = useState<FlowWindowHours>(168);
   const [categoryFilter, setCategoryFilter] = useState<"all" | FlowCategory>("all");
@@ -214,8 +176,9 @@ export function FlowView() {
   const [details, setDetails] = useState(false);
   const [showAllPaths, setShowAllPaths] = useState(false);
 
-  // The server rebuilds the map at most every 3 minutes, so board changes do not refetch it.
-  const { data, error } = useLive(() => rpc.call("flow_map", { windowHours }), [windowHours], {
+  // Only goal names and the window change which cached examples to show.
+  const { data, error } = useLive(() => rpc.call("flow_map", { windowHours }), [windowHours, names], {
+    cacheKey: `flow_map:${windowHours}`,
     realtime: false,
   });
 
@@ -236,26 +199,10 @@ export function FlowView() {
   const windowShort = data.windowHours === 24 ? "24h" : `${data.windowHours / 24}d`;
   const { efficiency, hierarchy, coordination } = data;
 
-  const msgPerJobTrend = trendBadge(efficiency.messagesPerFinishedJob, efficiency.prevMessagesPerFinishedJob, {
-    unit: "pct",
-    lowerIsBetter: true,
-    windowShort,
-  });
-  const relayTrend = trendBadge(efficiency.relaySharePct, efficiency.prevRelaySharePct, {
-    unit: "points",
-    lowerIsBetter: true,
-    windowShort,
-  });
-  const hopsTrend = trendBadge(efficiency.avgHopsUserToWorker, efficiency.prevAvgHopsUserToWorker, {
-    unit: "raw",
-    lowerIsBetter: true,
-    windowShort,
-  });
-  const churnTrend = trendBadge(efficiency.autoChurnSharePct, efficiency.prevAutoChurnSharePct, {
-    unit: "points",
-    lowerIsBetter: true,
-    windowShort,
-  });
+  const msgPerJobTrend = trendBadge(efficiency.messagesPerFinishedJob, efficiency.prevMessagesPerFinishedJob, "pct", windowShort);
+  const relayTrend = trendBadge(efficiency.relaySharePct, efficiency.prevRelaySharePct, "points", windowShort);
+  const hopsTrend = trendBadge(efficiency.avgHopsUserToWorker, efficiency.prevAvgHopsUserToWorker, "raw", windowShort);
+  const churnTrend = trendBadge(efficiency.autoChurnSharePct, efficiency.prevAutoChurnSharePct, "points", windowShort);
 
   const hours = data.windowHours;
   const busiest = filteredEdges[0];
@@ -528,7 +475,7 @@ function FlowDiagram({
   const [hoveredEdgeId, setHoveredEdgeId] = useState<string | null>(null);
 
   const pairSet = useMemo(() => new Set(edges.map((e) => `${e.from}->${e.to}`)), [edges]);
-  const activeJobCount = hierarchy.desks.reduce((s, d) => s + d.runningJobs.length, 0);
+  const activeJobCount = hierarchy.desks.reduce((s, d) => s + d.runningJobs, 0);
 
   const dynamicSub: Record<FlowRole, string> = {
     user: "Chats & approvals",

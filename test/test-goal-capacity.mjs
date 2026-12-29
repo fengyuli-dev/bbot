@@ -1,4 +1,5 @@
 import { fixtureId } from "./fixture-id.mjs";
+import { bootTeam } from "./team-fixture.mjs";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
@@ -104,47 +105,33 @@ async function fixture(t, startTime = "09:00") {
       "",
     ].join("\n"),
   );
-  const sent = [], threads = new Map();
+  t.after(() => rm(root, { recursive: true, force: true }));
   let now = pt(startTime);
   t.mock.method(Date, "now", () => now);
   let fail = false;
-  let host = createFakePluginHost({
-    pluginId: "bbot",
-    sdk: {
-      projects: { list: async () => [{ id: "proj_test", name: "Workspace", sources: [{ path: root, isDefault: true }] }] },
-      providers: { list: async () => [] },
-      threads: {
-        get: async ({ threadId }) => threads.get(threadId),
-        spawn: async ({ title }) => {
-          const thread = makeThreadResponse({ id: `thr_${threads.size}`, status: "idle", title });
-          threads.set(thread.id, thread);
-          return thread;
-        },
-        update: async () => {},
-        send: async (message) => {
-          if (fail) throw new Error("send failed");
-          sent.push(message);
-        },
-        timeline: async () => ({ rows: [], timelinePage: { olderCursor: null } }),
-        events: { list: async () => [] },
-        promptHistory: async () => [],
+  const b = await bootTeam(t, plugin, {
+    root,
+    pointers: false,
+    autoReload: false,
+    review: false,
+    emptyTimeline: true,
+    threadSdk: ({ threads, sent }) => ({
+      get: async ({ threadId }) => threads.get(threadId),
+      spawn: async ({ title }) => {
+        const thread = makeThreadResponse({ id: `thr_${threads.size}`, status: "idle", title });
+        threads.set(thread.id, thread);
+        return thread;
       },
-    },
+      send: async (message) => {
+        if (fail) throw Object.assign(new Error("send failed"), { status: 409 });
+        sent.push(message);
+      },
+    }),
   });
-  t.after(async () => {
-    await host.harness.lifecycle.dispose();
-    await rm(root, { recursive: true, force: true });
-  });
-  await plugin(host.bb);
-  const db = () => host.bb.storage.database();
+  const { threads, sent, cli: run, ok } = b;
+  const db = () => b.live;
   threads.set("thr_relay", makeThreadResponse({ id: "thr_relay", status: "idle" }));
   db().prepare("INSERT INTO strings (key, value) VALUES ('relayThreadId', 'thr_relay')").run();
-  const run = (args, threadId) => host.harness.behavior.runCli(args, { threadId, projectId: "proj_test" });
-  const ok = async (args, threadId) => {
-    const result = await run(args, threadId);
-    assert.equal(result.exitCode, 0, result.stderr);
-    return result.stdout;
-  };
   const addGoal = async (name) => {
     const result = await ok(["goal", "add", name, "--title", name]);
     return result.match(/@thread:(\S+)/)[1];
@@ -159,7 +146,7 @@ async function fixture(t, startTime = "09:00") {
   };
   const lead = await addGoal("parallel-goal");
   const dispatch = (threadId, initiator, senderThreadId, text) =>
-    host.harness.inspection.registrations.hooks["message.dispatch"](makeMessageDispatchHookContext({
+    b.host.harness.inspection.registrations.hooks["message.dispatch"](makeMessageDispatchHookContext({
       thread: { id: threadId }, initiator, senderThreadId, input: { blocks: [{ type: "text", text, mentions: [] }] },
     }));
   return {
@@ -168,10 +155,10 @@ async function fixture(t, startTime = "09:00") {
     nudges: () => sent.filter((m) => m.input.some((b) => b.text.includes("List what could run in parallel now"))),
     state: (patch, id = lead) => threads.set(id, { ...threads.get(id), ...patch }),
     fail: (value) => { fail = value; },
-    reload: async () => { host = await host.harness.lifecycle.reload(plugin); },
+    reload: b.reload,
     tick: async (time) => {
       if (time !== undefined) now = typeof time === "string" ? pt(time) : time;
-      const service = host.harness.behavior.runService("goal-capacity");
+      const service = b.host.harness.behavior.runService("goal-capacity");
       await new Promise((resolve) => setImmediate(resolve));
       service.controller.abort();
       await service.done;

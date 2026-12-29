@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
+import { bootTeam } from "./team-fixture.mjs";
 import { test } from "node:test";
-import { createFakePluginHost, makeThreadResponse } from "./fake-host.mjs";
+import { makeThreadResponse } from "./fake-host.mjs";
 import plugin from "../dist/server.js";
 
 process.env.BB_TEAM_HEALTH_PROBES = "on";
@@ -10,45 +11,37 @@ process.env.BB_TEAM_SETUP_VERSIONS = '{"bb":"test","providers":{}}';
 
 const providers = ["claude-code", "codex", "acp-opencode"];
 const profiles = ["claude-default", "codex-default", "opencode-default"];
+const bootModels = (t, provs, threadSdk) => bootTeam(t, plugin, {
+  agentSkillIds: ["agent-team-commands"],
+  providers: provs,
+  pointers: false,
+  autoReload: false,
+  review: false,
+  resetChief: false,
+  threadSdk,
+});
 
 for (const signedIn of [1, 2, 4, 3, 5, 6, 7]) {
   const working = providers.filter((_, i) => signedIn & (1 << i));
   test(`fresh install signed in to ${working.join(" and ")}`, async (t) => {
-    const threads = new Map();
     const launches = [];
-    const projectId = "proj_test";
-    const host = createFakePluginHost({
-      pluginId: "bbot",
-      agentSkillIds: ["agent-team-commands"],
-      sdk: {
-        projects: { list: async () => [{ id: projectId, name: "Workspace", sources: [] }] },
-        // All three CLIs are installed. Only the signed-in ones can finish a turn.
-        providers: { list: async () => providers.map((id) => ({ id, displayName: id, available: true })) },
-        threads: {
-          spawn: async (args) => {
-            const id = `thr_${launches.length + 1}`;
-            const status = working.includes(args.providerId) ? "idle" : "error";
-            const thread = makeThreadResponse({ id, status, providerId: args.providerId });
-            threads.set(id, thread);
-            launches.push({ ...args, id });
-            return thread;
-          },
-          get: async ({ threadId }) => threads.get(threadId),
-          output: async ({ threadId }) => ({ output: launches.find((s) => s.id === threadId).prompt.split(" ").at(-1) }),
-          delete: async ({ threadId }) => threads.delete(threadId),
-          send: async () => {},
-          stop: async () => {},
-          update: async () => {},
+    const { threads, ok } = await bootModels(
+      t,
+      providers.map((id) => ({ id, displayName: id, available: true })),
+      ({ threads: map }) => ({
+        spawn: async (args) => {
+          const id = `thr_${launches.length + 1}`;
+          const thread = makeThreadResponse({ id, status: working.includes(args.providerId) ? "idle" : "error", providerId: args.providerId });
+          map.set(id, thread);
+          launches.push({ ...args, id });
+          return thread;
         },
-      },
-    });
-    t.after(() => host.harness.lifecycle.dispose());
-    await plugin(host.bb);
-    const cli = async (...args) => {
-      const result = await host.harness.behavior.runCli(args, { projectId });
-      assert.equal(result.exitCode, 0, result.stderr);
-      return result.stdout;
-    };
+        get: async ({ threadId }) => map.get(threadId),
+        output: async ({ threadId }) => ({ output: launches.find((s) => s.id === threadId).prompt.split(" ").at(-1) }),
+        delete: async ({ threadId }) => map.delete(threadId),
+      }),
+    );
+    const cli = (...args) => ok(args);
     const role = (name, job) => launches.find((s) =>
       s.pluginMetadata.role === name && (!job || s.pluginMetadata.taskId === job));
     await Promise.all([cli("chief"), cli("desk", "ops")]);
@@ -84,29 +77,13 @@ for (const signedIn of [1, 2, 4, 3, 5, 6, 7]) {
 }
 
 test("an explicit model and pool survive discovery and reload", async (t) => {
-  const projectId = "proj_test";
-  let host = createFakePluginHost({
-    pluginId: "bbot",
-    agentSkillIds: ["agent-team-commands"],
-    sdk: {
-      projects: { list: async () => [{ id: projectId, name: "Workspace", sources: [] }] },
-      providers: { list: async () => [{ id: "codex", available: true }] },
-      threads: {
-        spawn: async () => makeThreadResponse({ id: "thr_probe", status: "error" }),
-        get: async () => makeThreadResponse({ id: "thr_probe", status: "error" }),
-        stop: async () => {},
-        delete: async () => {},
-      },
-    },
-  });
-  t.after(() => host.harness.lifecycle.dispose());
-  await plugin(host.bb);
-  const cli = async (...args) => {
-    const r = await host.harness.behavior.runCli(["harness", ...args], { projectId });
-    assert.equal(r.exitCode, 0, r.stderr);
-    return r.stdout;
-  };
-  const failed = await host.harness.behavior.runCli(["chief"], { projectId });
+  const b = await bootModels(t, [{ id: "codex", available: true }], () => ({
+    spawn: async () => makeThreadResponse({ id: "thr_probe", status: "error" }),
+    get: async () => makeThreadResponse({ id: "thr_probe", status: "error" }),
+    delete: async () => {},
+  }));
+  const cli = (...args) => b.ok(["harness", ...args]);
+  const failed = await b.cli(["chief"]);
   assert.notEqual(failed.exitCode, 0);
   assert.match(failed.stderr, /No provider passed/);
   await cli("add", "my-model", "--provider", "codex", "--model", "my-choice", "--reasoning", "high");
@@ -117,7 +94,7 @@ test("an explicit model and pool survive discovery and reload", async (t) => {
   assert.equal(before.tiers.hard, "my-model");
   assert.deepEqual(before.tiers.standard, ["my-model"]);
   assert.equal(before.harnesses.find((h) => h.name === "my-model").model, "my-choice");
-  host = await host.harness.lifecycle.reload(plugin);
+  await b.reload();
   const after = JSON.parse(await cli("list", "--json"));
   assert.deepEqual(after.harnesses, before.harnesses);
   assert.deepEqual(after.tiers, before.tiers);
@@ -125,39 +102,24 @@ test("an explicit model and pool survive discovery and reload", async (t) => {
 
 for (const scenario of ["later sign-in", "temporary failure", "manual retry"]) {
   test(`${scenario} restores only automatic settings and checks only skipped providers`, async (t) => {
-    const projectId = "proj_test";
     const checks = [];
     let ready = false;
-    let host = createFakePluginHost({
-      pluginId: "bbot",
-      agentSkillIds: ["agent-team-commands"],
-      sdk: {
-        projects: { list: async () => [{ id: projectId, name: "Workspace", sources: [] }] },
-        providers: { list: async () => providers.slice(0, 2).map((id) => ({ id, available: true })) },
-        threads: {
-          spawn: async (args) => {
-            checks.push(args.providerId);
-            if (!ready && args.providerId === "claude-code") {
-              throw new Error(scenario === "temporary failure" ? "service temporarily unavailable" : "not logged in");
-            }
-            const thread = makeThreadResponse({ id: `thr_${checks.length}`, status: "idle" });
-            setTimeout(() => host.harness.behavior.emitThreadEvent("thread.idle", {
-              thread, lastAssistantText: args.prompt.split(" ").at(-1),
-            }), 1);
-            return thread;
-          },
-          stop: async () => {},
-          delete: async () => {},
-        },
+    let b;
+    b = await bootModels(t, providers.slice(0, 2).map((id) => ({ id, available: true })), () => ({
+      spawn: async (args) => {
+        checks.push(args.providerId);
+        if (!ready && args.providerId === "claude-code") {
+          throw new Error(scenario === "temporary failure" ? "service temporarily unavailable" : "not logged in");
+        }
+        const thread = makeThreadResponse({ id: `thr_${checks.length}`, status: "idle" });
+        setTimeout(() => b.host.harness.behavior.emitThreadEvent("thread.idle", {
+          thread, lastAssistantText: args.prompt.split(" ").at(-1),
+        }), 1);
+        return thread;
       },
-    });
-    t.after(() => host.harness.lifecycle.dispose());
-    await plugin(host.bb);
-    const cli = async (...args) => {
-      const result = await host.harness.behavior.runCli(["harness", ...args], { projectId });
-      assert.equal(result.exitCode, 0, result.stderr);
-      return result.stdout;
-    };
+      delete: async () => {},
+    }));
+    const cli = (...args) => b.ok(["harness", ...args]);
     const initial = await cli("list");
     assert.match(initial, /Skipped acp-opencode: unavailable in BB/);
     assert.match(initial, scenario === "temporary failure" ? /temporarily unavailable/ : /check sign-in/);
@@ -171,7 +133,7 @@ for (const scenario of ["later sign-in", "temporary failure", "manual retry"]) {
     ready = true;
     checks.length = 0;
     if (scenario === "manual retry") await cli("check", "claude-default");
-    else host = await host.harness.lifecycle.reload(plugin);
+    else await b.reload();
     const { tiers, skipped } = JSON.parse(await cli("list", "--json"));
     assert.deepEqual(checks, ["claude-code"]);
     assert.deepEqual(skipped.map((s) => s.providerId), ["acp-opencode"]);
@@ -179,35 +141,20 @@ for (const scenario of ["later sign-in", "temporary failure", "manual retry"]) {
     assert.equal(tiers.hard, "pinned");
     assert.equal(tiers.light, "claude-default");
     assert.deepEqual(tiers.standard, scenario === "temporary failure" ? ["codex-default"] : ["claude-default", "codex-default"]);
-    host = await host.harness.lifecycle.reload(plugin);
+    await b.reload();
     assert.deepEqual(JSON.parse(await cli("list", "--json")).tiers, tiers);
     assert.deepEqual(checks, ["claude-code"]);
   });
 }
 
 test("existing custom harnesses without starter profiles survive upgrade untouched", async (t) => {
-  const projectId = "proj_test";
   let spawned = 0;
-  let host = createFakePluginHost({
-    pluginId: "bbot",
-    agentSkillIds: ["agent-team-commands"],
-    sdk: {
-      projects: { list: async () => [{ id: projectId, name: "Workspace", sources: [] }] },
-      providers: { list: async () => [{ id: "codex", available: true }] },
-      threads: {
-        spawn: async () => {
-          spawned++;
-          return makeThreadResponse({ id: `thr_${spawned}`, status: "idle" });
-        },
-        get: async ({ threadId }) => makeThreadResponse({ id: threadId, status: "idle" }),
-        stop: async () => {},
-        delete: async () => {},
-      },
-    },
-  });
-  t.after(() => host.harness.lifecycle.dispose());
-  await plugin(host.bb);
-  const db = host.bb.storage.database();
+  const b = await bootModels(t, [{ id: "codex", available: true }], () => ({
+    spawn: async () => makeThreadResponse({ id: `thr_${++spawned}`, status: "idle" }),
+    get: async ({ threadId }) => makeThreadResponse({ id: threadId, status: "idle" }),
+    delete: async () => {},
+  }));
+  const db = b.live;
   db.prepare(`DELETE FROM harnesses`).run();
   db.prepare(`DELETE FROM meta WHERE key = 'levelsSeeded' OR key LIKE 'autoHarness:%'`).run();
   db.prepare(`DELETE FROM strings WHERE key LIKE 'starterSkipped:%' OR key LIKE 'level:%' OR key LIKE 'role:%'`).run();
@@ -221,10 +168,8 @@ test("existing custom harnesses without starter profiles survive upgrade untouch
     "level:standard:pool", JSON.stringify(["custom-live"]),
   );
   spawned = 0;
-  host = await host.harness.lifecycle.reload(plugin);
-  const res = await host.harness.behavior.runCli(["harness", "list", "--json"], { projectId });
-  assert.equal(res.exitCode, 0, res.stderr);
-  const list = JSON.parse(res.stdout);
+  await b.reload();
+  const list = JSON.parse(await b.ok(["harness", "list", "--json"]));
   assert.deepEqual(list.harnesses.map((h) => h.name), ["custom-live"]);
   assert.equal(list.tiers.hard, "custom-live");
   assert.deepEqual(list.tiers.standard, ["custom-live"]);

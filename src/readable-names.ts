@@ -5,7 +5,6 @@
 const HYPHEN = "[-\u2010-\u2015\u2212\uFE58\uFE63\uFF0D]";
 
 const LETTER_ID_RE = new RegExp(`(?<![a-z0-9])([OTACBP])${HYPHEN}(\\d+)(?![a-z0-9])`, "gi");
-const BB_ID_RE = /(?<![A-Za-z0-9_])((?:[Tt][Hh][Rr]|[Aa][Uu][Tt][Oo])_(?=[a-z0-9-]*\d)[a-z0-9][a-z0-9-]{6,}[a-z0-9])(?![A-Za-z0-9_-])/g;
 const BB_ID_CANDIDATE_RE = /(?<![A-Za-z0-9_])((?:[Tt][Hh][Rr]|[Aa][Uu][Tt][Oo])_[a-z0-9][a-z0-9-]{6,}[a-z0-9])(?![A-Za-z0-9_-])/g;
 
 export type InternalIdKind = "O" | "T" | "A" | "C" | "B" | "P" | "thr" | "auto";
@@ -41,30 +40,14 @@ export function findInternalIds(text: string, lookup?: ReadableLookup): Internal
       });
     }
   }
-  const bbPositions = new Set<number>();
-  for (const m of folded.matchAll(BB_ID_RE)) {
-    if (m[1]) {
-      const idx = m.index ?? 0;
-      bbPositions.add(idx);
-      const lower = m[1].toLowerCase();
-      indexed.push({
-        index: idx,
-        hit: { raw: m[1], kind: lower.startsWith("thr_") ? "thr" : "auto", num: null },
-      });
-    }
-  }
-  if (lookup?.hasId) {
-    for (const m of folded.matchAll(BB_ID_CANDIDATE_RE)) {
-      const idx = m.index ?? 0;
-      if (!m[1] || bbPositions.has(idx)) continue;
-      const lower = m[1].toLowerCase();
-      if (lookup.hasId(lower)) {
-        indexed.push({
-          index: idx,
-          hit: { raw: m[1], kind: lower.startsWith("thr_") ? "thr" : "auto", num: null },
-        });
-      }
-    }
+  for (const m of folded.matchAll(BB_ID_CANDIDATE_RE)) {
+    if (!m[1]) continue;
+    const lower = m[1].toLowerCase();
+    if (!/\d/.test(m[1]) && !lookup?.hasId?.(lower)) continue;
+    indexed.push({
+      index: m.index ?? 0,
+      hit: { raw: m[1], kind: lower.startsWith("thr_") ? "thr" : "auto", num: null },
+    });
   }
   indexed.sort((a, b) => a.index - b.index);
   return indexed.map((entry) => entry.hit);

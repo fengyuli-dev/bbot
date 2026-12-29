@@ -30,6 +30,7 @@ test("Chief instructions are available immediately after reload and survive a fa
       threads: {
         get: async ({ threadId }) => makeThreadResponse({ id: threadId }),
         update: async () => {},
+        events: { list: async () => [] },
         send: async (message) => sent.push(message),
       },
     },

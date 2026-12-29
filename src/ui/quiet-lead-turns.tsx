@@ -11,8 +11,6 @@ import {
   type TimelineCursor,
   type TimelinePageLike,
 } from "../quiet-turns";
-import { correctedRows, type Correction } from "../corrections";
-import { correctionSchema } from "../contract";
 import { useBoardRpc, useLive } from "./common";
 
 /**
@@ -23,7 +21,6 @@ import { useBoardRpc, useLive } from "./common";
  */
 interface QuietLeadConfig {
   enabled: boolean;
-  corrections: Correction[];
   labels: readonly string[];
   leadThreadIds: ReadonlySet<string>;
   briefedUserRowIds: ReadonlySet<string>;
@@ -34,7 +31,6 @@ const DEFAULT_LABELS = ["Team update for this goal", "Team update for the Chief"
 
 const EMPTY_CONFIG: QuietLeadConfig = {
   enabled: false,
-  corrections: [],
   labels: DEFAULT_LABELS,
   leadThreadIds: new Set(),
   briefedUserRowIds: new Set(),
@@ -42,8 +38,6 @@ const EMPTY_CONFIG: QuietLeadConfig = {
 };
 
 let currentConfig: QuietLeadConfig = EMPTY_CONFIG;
-// Even in Show, a raw socket snapshot would replace an inline correction.
-let refetchThreads = new Set<string>();
 /** Set while mounted: ask BB to refetch the quiet threads' timelines through the filter. */
 let requestQuietRefetch: (() => void) | null = null;
 let currentConfigKey = "";
@@ -52,7 +46,6 @@ let inflightBootstrap: Promise<void> | null = null;
 
 interface QuietPayload {
   enabled: boolean;
-  corrections: Correction[];
   labels: string[];
   leadThreadIds: string[];
   briefedUserRowIds: string[];
@@ -62,7 +55,6 @@ interface QuietPayload {
 function applyConfig(data: QuietPayload) {
   const nextKey = JSON.stringify([
     data.enabled,
-    data.corrections,
     [...data.labels].sort(),
     [...data.leadThreadIds].sort(),
     [...data.briefedUserRowIds].sort(),
@@ -72,13 +64,11 @@ function applyConfig(data: QuietPayload) {
   currentConfigKey = nextKey;
   currentConfig = {
     enabled: data.enabled,
-    corrections: data.corrections,
     labels: data.labels.length ? data.labels : DEFAULT_LABELS,
     leadThreadIds: new Set(data.leadThreadIds),
     briefedUserRowIds: new Set(data.briefedUserRowIds),
     briefedTurnIds: new Set(data.briefedTurnIds),
   };
-  refetchThreads = new Set(data.enabled ? data.leadThreadIds : data.corrections.map(c => c.threadId));
   for (const id of data.leadThreadIds) frontThreads.add(id);
   hasLoadedConfig = true;
   if (changed && typeof window !== "undefined") {
@@ -99,7 +89,6 @@ function parseRpcPayload(json: unknown): QuietPayload | null {
   if (!labels.length && typeof body.label === "string") labels.push(body.label);
   return {
     enabled: body.enabled,
-    corrections: correctionSchema.array().safeParse(body.corrections).data ?? [],
     labels,
     leadThreadIds: strings(body.leadThreadIds),
     briefedUserRowIds: strings(body.briefedUserRowIds),
@@ -190,7 +179,7 @@ export function mountQuietLeadTurns({ pluginId }: { pluginId: string }) {
     parsedUrl.searchParams.delete("afterTag");
     const nextInput = input instanceof Request ? new Request(parsedUrl.toString(), input) : parsedUrl.toString();
     const res = await origFetch(nextInput, init);
-    if (!res.ok || (mode !== "filter" && !currentConfig.corrections.some(c => c.threadId === targetThreadId))) return res;
+    if (!res.ok || mode !== "filter") return res;
 
     let json: TimelinePageLike<QuietTimelineRow>;
     try {
@@ -212,15 +201,13 @@ export function mountQuietLeadTurns({ pluginId }: { pluginId: string }) {
       return (await older.json()) as TimelinePageLike<QuietTimelineRow>;
     };
 
-    const out = mode === "snapshot" ? json : await fillFilteredTimeline(
+    const out = await fillFilteredTimeline(
       json,
       fetchOlder,
       currentConfig.briefedUserRowIds,
       currentConfig.briefedTurnIds,
       currentConfig.labels,
     );
-
-    out.rows = correctedRows(out.rows, targetThreadId, currentConfig.corrections);
 
     const plan = staleTimelinePlan({
       announced: announcedSeq.get(targetThreadId),
@@ -264,17 +251,17 @@ export function mountQuietLeadTurns({ pluginId }: { pluginId: string }) {
       get(this: MessageEvent) {
         const raw = getData.call(this) as unknown;
         if (this.target instanceof WebSocket) rememberSocket(this.target);
-        if (typeof raw !== "string" || !refetchThreads.size || !(this.target instanceof WebSocket)) return raw;
+        if (typeof raw !== "string" || !currentConfig.enabled || !currentConfig.leadThreadIds.size || !(this.target instanceof WebSocket)) return raw;
         if (rewritten.has(this)) return rewritten.get(this);
         let value: unknown = raw;
         try {
-          for (const [threadId, seq] of announcedTimelineSeqs(raw, refetchThreads))
+          for (const [threadId, seq] of announcedTimelineSeqs(raw, currentConfig.leadThreadIds))
             announcedSeq.set(threadId, Math.max(announcedSeq.get(threadId) ?? 0, seq));
         } catch {
           // Non-fatal: only the catch-up refetch depends on it.
         }
         try {
-          value = quietRealtimeMessage(raw, refetchThreads) ?? raw;
+          value = quietRealtimeMessage(raw, currentConfig.leadThreadIds) ?? raw;
         } catch {
           value = raw;
         }
@@ -350,7 +337,6 @@ export function mountQuietLeadTurns({ pluginId }: { pluginId: string }) {
     catchUpState.clear();
     handedSeq.clear();
     currentConfig = EMPTY_CONFIG;
-    refetchThreads.clear();
     currentConfigKey = "";
     hasLoadedConfig = false;
   };
@@ -366,6 +352,7 @@ export function QuietLeadTurns() {
   const { data } = useLive(
     () => rpc.call("lead_quiet_state", { threadId: threadId ?? null }),
     [threadId],
+    { cacheKey: `lead_quiet_state:${threadId ?? "none"}` },
   );
 
   useEffect(() => {

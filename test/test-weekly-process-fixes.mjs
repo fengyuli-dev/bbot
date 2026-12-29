@@ -1,64 +1,18 @@
 import { fixtureId } from "./fixture-id.mjs";
-import { withReview } from "./review-fixture.mjs";
+import { bootTeam } from "./team-fixture.mjs";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { createFakePluginHost, makeThreadResponse } from "./fake-host.mjs";
+import { makeThreadResponse } from "./fake-host.mjs";
 import plugin from "../dist/server.js";
 
 const settle = () => new Promise((resolve) => setTimeout(resolve, 60));
 const text = (m) => m.input.map((b) => b.text).join("\n");
 
 async function boot(t, { workspaceRoot, ...extraSettings } = {}) {
-  const threads = new Map();
-  const spawned = [];
-  const sent = [];
-  let host = createFakePluginHost({
-    pluginId: "bbot",
-    settings: extraSettings,
-    sdk: {
-      projects: { list: async () => [{ id: "proj_test", name: "Workspace", sources: workspaceRoot ? [{ path: workspaceRoot, isDefault: true }] : [] }] },
-      providers: { list: async () => [] },
-      threads: {
-        get: async ({ threadId }) => {
-          const thread = threads.get(threadId);
-          if (!thread) throw Object.assign(new Error("missing"), { status: 404 });
-          return thread;
-        },
-        spawn: async (payload) => {
-          const thread = makeThreadResponse({ id: `thr_${spawned.length + 1}`, status: "idle", title: payload.title });
-          spawned.push({ thread, ...payload });
-          threads.set(thread.id, thread);
-          return thread;
-        },
-        send: async (message) => { sent.push(message); },
-        update: async () => {},
-        archive: async () => {},
-        stop: async () => {},
-        events: { list: async () => [] },
-        promptHistory: async () => [],
-        queuedMessages: { list: async () => [], delete: async () => {} },
-      },
-    },
-  });
-  t.after(async () => host.harness.lifecycle.dispose());
-  await plugin(host.bb);
-  const db = host.bb.storage.database();
-  for (const [key, id] of [["chiefThreadId", "thr_chief"], ["relayThreadId", "thr_relay"]]) {
-    threads.set(id, makeThreadResponse({ id, status: "idle" }));
-    db.prepare("INSERT INTO strings (key, value) VALUES (?, ?)").run(key, id);
-  }
-  host = await host.harness.lifecycle.reload(plugin);
-  const live = host.bb.storage.database();
-  live.prepare("UPDATE meta SET value = 0 WHERE key = 'chiefStale'").run();
-  const ok = async (argv, threadId) => {
-    const result = await withReview(host, argv, { threadId, projectId: "proj_test" });
-    assert.equal(result.exitCode, 0, result.stderr);
-    return result.stdout;
-  };
-  return { host, live, threads, spawned, sent, ok };
+  return bootTeam(t, plugin, { root: workspaceRoot, settings: extraSettings });
 }
 
 test("chief broadcasts and rule commands do not echo back to the chief", async (t) => {
@@ -291,8 +245,8 @@ test("concerns sent to Chief or a goal lead point to the shared correction rule"
   const toChief = msgs.filter((m) => m.threadId === "thr_chief").map(text).join("\n");
   const toOps = msgs.filter((m) => m.threadId === "thr_ops_desk").map(text).join("\n");
 
-  assert.match(toLead, /follow Corrections in the user-facing guide/);
-  assert.match(toChief, /follow Corrections in the user-facing guide/);
+  assert.match(toLead, /say the right thing plainly in your next visible reply/);
+  assert.match(toChief, /say the right thing plainly in your next visible reply/);
   assert.match(toOps, /\[concern C-\d+ from @critic\]/);
-  assert.doesNotMatch(toOps, /follow Corrections in the user-facing guide/);
+  assert.doesNotMatch(toOps, /say the right thing plainly in your next visible reply/);
 });

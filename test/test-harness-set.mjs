@@ -430,8 +430,10 @@ test("live leads follow inherited and explicit harness changes only when idle wi
   // Changing providers requires a handoff. Only the replaced lead is retired.
   threads.get(busy).status = "starting";
   threads.get(queued).queuedMessageCount = 1;
+  threads.get(idle).title = "My own title";
   await ok("harness", "set", "leads", "codex", "gpt-6.2-astra", "high");
   assert.deepEqual(archives, [idle]);
+  assert.equal(spawns[3].title, "My own title");
   assert.equal(spawns.length, 4);
   assert.equal(spawns[3].providerId, "codex");
   assert.equal(spawns[3].reasoningLevel, "high");

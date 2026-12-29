@@ -1,8 +1,8 @@
 import { fixtureId } from "./fixture-id.mjs";
-import { withReview } from "./review-fixture.mjs";
+import { bootTeam } from "./team-fixture.mjs";
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { createFakePluginHost, makeThreadResponse } from "./fake-host.mjs";
+import { makeThreadResponse } from "./fake-host.mjs";
 process.env.BB_TEAM_IDLE_RECHECK_MS = "20";
 const { default: plugin } = await import("../dist/server.js");
 import { isAgentTeamSectionThread, isThreadUnread, quietTurnReadDecision } from "../src/quiet-turns.ts";
@@ -196,38 +196,20 @@ test("quietTurnReadDecision: requests older pages until past lastReadAt or a vis
 });
 
 test("quiet hidden turns mark Chief and goal leads read without clearing real unread replies", async (t) => {
-  const threads = new Map();
   const timelines = new Map(); // threadId -> array of pages (newest last: pages[pages.length - 1] is latest)
-  const spawned = [];
   const markedRead = [];
   let onTimelineRead = null;
-
-  const setThread = (id, patch) => {
-    const prev = threads.get(id) ?? makeThreadResponse({ id, status: "idle" });
-    const next = { ...prev, ...patch };
-    threads.set(id, next);
-    return next;
-  };
-
-  let host = createFakePluginHost({
-    pluginId: "bbot",
-    sdk: {
-      projects: { list: async () => [{ id: "proj_test", name: "Workspace", sources: [] }] },
-      providers: { list: async () => [] },
-      threads: {
-        get: async ({ threadId }) => {
-          const thread = threads.get(threadId);
-          if (!thread) throw Object.assign(new Error("missing"), { status: 404 });
-          return thread;
-        },
-        spawn: async (payload) => {
-          const thread = makeThreadResponse({ id: `thr_${spawned.length + 1}`, status: "idle", title: payload.title });
-          spawned.push({ thread, ...payload });
-          threads.set(thread.id, thread);
-          return thread;
-        },
-        send: async () => {},
-        update: async () => {},
+  let setThread;
+  const b = await bootTeam(t, plugin, {
+    threadExtras: false,
+    threadSdk: ({ threads }) => {
+      setThread = (id, patch) => {
+        const prev = threads.get(id) ?? makeThreadResponse({ id, status: "idle" });
+        const next = { ...prev, ...patch };
+        threads.set(id, next);
+        return next;
+      };
+      return {
         updatePluginMetadata: async () => {},
         archive: async () => {},
         markRead: async ({ threadId }) => {
@@ -248,39 +230,24 @@ test("quiet hidden turns mark Chief and goal leads read without clearing real un
             const m = /^page_(\d+)$/.exec(beforeAnchorId);
             idx = m ? Number(m[1]) : -1;
           }
-          if (idx < 0 || idx >= pages.length) {
-            return { rows: [], timelinePage: { olderCursor: null } };
-          }
+          if (idx < 0 || idx >= pages.length) return { rows: [], timelinePage: { olderCursor: null } };
           return {
             rows: pages[idx],
-            timelinePage: {
-              olderCursor: idx > 0 ? { anchorId: `page_${idx - 1}`, anchorSeq: idx } : null,
-            },
+            timelinePage: { olderCursor: idx > 0 ? { anchorId: `page_${idx - 1}`, anchorSeq: idx } : null },
           };
         },
         events: { list: async () => [{ seq: 10 }] },
-      },
+      };
+    },
+    beforeReload: () => {
+      for (const id of ["thr_chief", "thr_relay"]) setThread(id, { status: "idle", lastReadAt: 1500, latestAttentionAt: 1050 });
     },
   });
-  t.after(async () => host.harness.lifecycle.dispose());
-  await plugin(host.bb);
-  const db = host.bb.storage.database();
-  for (const [key, id] of [["chiefThreadId", "thr_chief"], ["relayThreadId", "thr_relay"]]) {
-    setThread(id, { status: "idle", lastReadAt: 1500, latestAttentionAt: 1050 });
-    db.prepare("INSERT INTO strings (key, value) VALUES (?, ?)").run(key, id);
-  }
-  host = await host.harness.lifecycle.reload(plugin);
-  const live = host.bb.storage.database();
-  live.prepare("UPDATE meta SET value = 0 WHERE key = 'chiefStale'").run();
+  let { host, live } = b;
+  const { threads, spawned, cli, ok } = b;
   setThread("thr_bench", { status: "idle", lastReadAt: 1500, latestAttentionAt: 1050 });
   live.prepare("UPDATE specialists SET desk_thread_id = ? WHERE handle = 'bench'").run("thr_bench");
 
-  const cli = (argv, threadId) => withReview(host, argv, { threadId, projectId: "proj_test" });
-  const ok = async (argv, threadId) => {
-    const res = await cli(argv, threadId);
-    assert.equal(res.exitCode, 0, res.stderr);
-    return res.stdout;
-  };
   const runTurn = async (threadId, newAttentionAt, lastAssistantText = "Done.") => {
     const before = setThread(threadId, { status: "active" });
     await host.harness.behavior.emitThreadEvent("thread.active", { thread: before });
@@ -406,7 +373,8 @@ test("quiet hidden turns mark Chief and goal leads read without clearing real un
   assert.deepEqual(markedRead, [lead]);
 
   // 8. Plugin reload (no preTurnAttention in memory): still preserves unread visible turn and clears quiet turn after read.
-  host = await host.harness.lifecycle.reload(plugin);
+  await b.reload();
+  ({ host, live } = b);
   setThread(lead, { lastReadAt: 2500, latestAttentionAt: 3060 });
   timelines.set(lead, [
     [...userTurn(1, 1000), ...teamTurn(3, 3000, GOAL_LABEL)],
@@ -584,58 +552,44 @@ test("isThreadUnread and isAgentTeamSectionThread classify desks, section thread
 });
 
 test("dispatcher startup clears pre-existing unread dots on bbot desks, jobs, and reviews without touching Chief, leads, or adopted out-of-section threads", async (t) => {
-  const threads = new Map();
   const markedRead = [];
-  const setThread = (id, patch) => {
-    const prev = threads.get(id) ?? makeThreadResponse({ id, status: "idle" });
-    const next = { ...prev, ...patch };
-    threads.set(id, next);
-    return next;
-  };
-  let host = createFakePluginHost({
-    pluginId: "bbot",
+  let setThread;
+  const b = await bootTeam(t, plugin, {
+    threadExtras: false,
+    autoReload: false,
     sdk: {
-      projects: { list: async () => [{ id: "proj_test", name: "Workspace", sources: [] }] },
-      providers: { list: async () => [] },
       threadSections: {
         list: async () => [{ id: "sec_team", name: "bbot" }],
         create: async () => ({ id: "sec_team", name: "bbot" }),
       },
-      threads: {
-        get: async ({ threadId }) => {
-          const thread = threads.get(threadId);
-          if (!thread) throw Object.assign(new Error("missing"), { status: 404 });
-          return thread;
-        },
+    },
+    threadSdk: ({ threads }) => {
+      setThread = (id, patch) => {
+        const prev = threads.get(id) ?? makeThreadResponse({ id, status: "idle" });
+        const next = { ...prev, ...patch };
+        threads.set(id, next);
+        return next;
+      };
+      return {
         list: async ({ sectionId, archived }) =>
           [...threads.values()].filter((th) => {
             if (archived === false && (th.archivedAt !== null || th.deletedAt !== null)) return false;
             if (sectionId && th.sectionId !== sectionId) return false;
             return true;
           }),
-        spawn: async (payload) => {
-          const id = `thr_spawn_${threads.size + 1}`;
-          return setThread(id, { title: payload.title, sectionId: payload.sectionId ?? null, lastReadAt: 5000, latestAttentionAt: 5000 });
-        },
-        send: async () => {},
-        update: async () => {},
+        spawn: async (payload) => setThread(`thr_spawn_${threads.size + 1}`, { title: payload.title, sectionId: payload.sectionId ?? null, lastReadAt: 5000, latestAttentionAt: 5000 }),
         updatePluginMetadata: async () => {},
         archive: async () => {},
         markRead: async ({ threadId }) => {
           markedRead.push(threadId);
           const th = threads.get(threadId);
-          const readAt = Math.max(th?.latestAttentionAt ?? 0, th?.lastReadAt ?? 0) + 1;
-          return setThread(threadId, { lastReadAt: readAt });
+          return setThread(threadId, { lastReadAt: Math.max(th?.latestAttentionAt ?? 0, th?.lastReadAt ?? 0) + 1 });
         },
-        events: { list: async () => [] },
-      },
+      };
     },
   });
-  t.after(async () => host.harness.lifecycle.dispose());
-  await plugin(host.bb);
-  const db = host.bb.storage.database();
-  db.prepare("INSERT INTO strings (key, value) VALUES ('chiefThreadId', 'thr_chief')").run();
-  db.prepare("INSERT INTO strings (key, value) VALUES ('relayThreadId', 'thr_relay')").run();
+  const { threads, cli } = b;
+  const db = b.live;
   db.prepare("INSERT INTO strings (key, value) VALUES ('teamSectionId', 'sec_team')").run();
   setThread("thr_chief", { lastReadAt: 1000, latestAttentionAt: 2000 });
   setThread("thr_relay", { lastReadAt: 1000, latestAttentionAt: 2000, visibility: "hidden" });
@@ -662,11 +616,11 @@ test("dispatcher startup clears pre-existing unread dots on bbot desks, jobs, an
   db.prepare(`INSERT INTO tasks (id, seq, kind, project_id, title, brief, status, priority, labels, review_mode, assignee, thread_id, reviewer_thread_id, position, created_at, updated_at)
     VALUES ('fix-bug', 2, 'task', 'proj_test', 'Fix bug', '', 'review', 'normal', '[]', 'agent', 'ops', 'thr_job', 'thr_rev', 2, ?, ?)`).run(now, now);
 
-  host = await host.harness.lifecycle.reload(plugin);
-  const adopted = await withReview(host, ["adopt", "--thread", "thr_adopted"], { threadId: "thr_chief", projectId: "proj_test" });
+  await b.reload();
+  const adopted = await cli(["adopt", "--thread", "thr_adopted"], "thr_chief");
   assert.equal(adopted.exitCode, 0, adopted.stderr);
 
-  const dispatcher = host.harness.behavior.runService("dispatcher");
+  const dispatcher = b.host.harness.behavior.runService("dispatcher");
   for (let i = 0; i < 120 && markedRead.length < 5; i++) {
     await new Promise((resolve) => setTimeout(resolve, 100));
   }

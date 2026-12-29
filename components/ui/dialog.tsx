@@ -1,22 +1,14 @@
 import * as React from "react";
 import * as DialogPrimitive from "@radix-ui/react-dialog";
-import { Slot } from "@radix-ui/react-slot";
 
 import { cn } from "../../lib/utils";
 import { usePortalScopeProps } from "../../lib/portal-scope";
-import { useBrowserDimmingModal } from "../../hooks/useBrowserDimmingModal";
 import {
   type ResponsiveOverlayContextValue,
   useResponsiveRoot,
-  MobileTrigger,
   ResponsiveDrawerShell,
   stripRadixContentProps,
 } from "./responsive-overlay.js";
-import {
-  blurActiveKeyboardInputBeforeOverlayOpen,
-  getOverlayTriggerClassName,
-  preventOverlayTriggerSelection,
-} from "./overlay-trigger.js";
 import { Icon } from "../../components/ui/icon.js";
 
 interface ResponsiveDialogContextValue extends ResponsiveOverlayContextValue {
@@ -104,84 +96,33 @@ function Dialog({
   );
 }
 
-const DialogTrigger = React.forwardRef<
+const DialogClose = React.forwardRef<
   HTMLButtonElement,
-  React.ComponentPropsWithoutRef<typeof DialogPrimitive.Trigger>
->(({ asChild, children, className, ...props }, ref) => {
-  const { isCompactViewport, open, onOpenChange } = useResponsiveDialog();
+  React.ButtonHTMLAttributes<HTMLButtonElement>
+>(({ onClick, children, ...props }, ref) => {
+  const { isCompactViewport, onOpenChange } = useResponsiveDialog();
 
   if (isCompactViewport) {
     return (
-      <MobileTrigger
+      <button
         ref={ref}
-        asChild={asChild}
-        open={open}
-        onOpenChange={onOpenChange}
-        haspopup="dialog"
-        className={className}
+        onClick={(event) => {
+          onClick?.(event);
+          if (!event.defaultPrevented) onOpenChange(false);
+        }}
         {...props}
       >
         {children}
-      </MobileTrigger>
+      </button>
     );
   }
 
   return (
-    <DialogPrimitive.Trigger
-      ref={ref}
-      asChild={asChild}
-      className={getOverlayTriggerClassName(className)}
-      onMouseDown={(event) => {
-        if (!open) {
-          blurActiveKeyboardInputBeforeOverlayOpen();
-        }
-        preventOverlayTriggerSelection(event);
-      }}
-      {...props}
-    >
+    <DialogPrimitive.Close ref={ref} onClick={onClick} {...props}>
       {children}
-    </DialogPrimitive.Trigger>
+    </DialogPrimitive.Close>
   );
 });
-DialogTrigger.displayName = "DialogTrigger";
-
-interface DialogCloseProps extends React.ButtonHTMLAttributes<HTMLButtonElement> {
-  asChild?: boolean;
-}
-
-const DialogClose = React.forwardRef<HTMLButtonElement, DialogCloseProps>(
-  ({ asChild, onClick, children, ...props }, ref) => {
-    const { isCompactViewport, onOpenChange } = useResponsiveDialog();
-
-    if (isCompactViewport) {
-      const Comp = asChild ? Slot : "button";
-      const handleClick: React.MouseEventHandler<HTMLButtonElement> = (
-        event,
-      ) => {
-        onClick?.(event);
-        if (!event.defaultPrevented) {
-          onOpenChange(false);
-        }
-      };
-      return (
-        <Comp ref={ref} onClick={handleClick} {...props}>
-          {children}
-        </Comp>
-      );
-    }
-
-    return (
-      <DialogPrimitive.Close
-        ref={ref}
-        asChild={asChild}
-        onClick={onClick}
-        {...props}
-      >
-        {children}
-      </DialogPrimitive.Close>
-    );
-  },
-);
 DialogClose.displayName = "DialogClose";
 
 const DialogOverlay = React.forwardRef<
@@ -226,27 +167,13 @@ function useChildrenRetainedWhileClosing(
 type DialogContentProps = React.ComponentPropsWithoutRef<
   typeof DialogPrimitive.Content
 > & {
-  onAfterCloseAutoFocus?: () => void;
   hideCloseButton?: boolean;
-  compactContentClassName?: string;
 };
 
 const DialogContent = React.forwardRef<HTMLDivElement, DialogContentProps>(
-  (
-    {
-      className,
-      children,
-      hideCloseButton = false,
-      compactContentClassName,
-      onAfterCloseAutoFocus,
-      onCloseAutoFocus,
-      ...props
-    },
-    ref,
-  ) => {
+  ({ className, children, hideCloseButton = false, ...props }, ref) => {
     const { isCompactViewport, open, onOpenChange, titleId, descriptionId } =
       useResponsiveDialog();
-    useBrowserDimmingModal(open);
     const scopeProps = usePortalScopeProps();
     const { content, finishClosing } = useChildrenRetainedWhileClosing(
       open,
@@ -258,15 +185,10 @@ const DialogContent = React.forwardRef<HTMLDivElement, DialogContentProps>(
       return (
         <ResponsiveDrawerShell
           open={open}
-          contentClassName={compactContentClassName}
           onOpenChange={onOpenChange}
-          onAfterCloseAutoFocus={onAfterCloseAutoFocus}
           onContentAnimationEnd={(settledOpen) => {
             if (!settledOpen) finishClosing();
           }}
-          onEscapeKeyDown={props.onEscapeKeyDown}
-          onPointerDownOutside={props.onPointerDownOutside}
-          onInteractOutside={props.onInteractOutside}
           labelledBy={titleId}
           describedBy={descriptionId}
         >
@@ -291,11 +213,7 @@ const DialogContent = React.forwardRef<HTMLDivElement, DialogContentProps>(
         <DialogPrimitive.Content
           ref={ref}
           {...scopeProps}
-          onCloseAutoFocus={(event) => {
-            finishClosing();
-            onCloseAutoFocus?.(event);
-            queueMicrotask(() => onAfterCloseAutoFocus?.());
-          }}
+          onCloseAutoFocus={finishClosing}
           className={cn(
             "fixed left-[50%] top-[50%] z-50 grid w-full max-w-lg grid-cols-[minmax(0,1fr)] translate-x-[-50%] translate-y-[-50%] gap-4 border border-border bg-card p-5 shadow-none duration-150 data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0 data-[state=closed]:slide-out-to-bottom-1 data-[state=open]:slide-in-from-bottom-1 sm:rounded-[6px]",
             className,
@@ -327,51 +245,25 @@ const DialogHeader = ({
 );
 DialogHeader.displayName = "DialogHeader";
 
-const DialogFooter = ({
-  className,
-  ...props
-}: React.HTMLAttributes<HTMLDivElement>) => (
-  <div
-    className={cn(
-      "flex flex-col-reverse gap-2 sm:flex-row sm:justify-end",
-      className,
-    )}
-    {...props}
-  />
-);
-DialogFooter.displayName = "DialogFooter";
-
 const DialogTitle = React.forwardRef<
   HTMLHeadingElement,
   React.ComponentPropsWithoutRef<typeof DialogPrimitive.Title>
->(({ asChild, className, id, children, ...props }, ref) => {
+>(({ className, id, children, ...props }, ref) => {
   const { isCompactViewport, titleId, registerTitleId } = useResponsiveDialog();
   const resolvedId = id ?? titleId;
   React.useLayoutEffect(() => {
-    if (!isCompactViewport) {
-      return;
-    }
+    if (!isCompactViewport) return;
     return registerTitleId(resolvedId);
   }, [isCompactViewport, registerTitleId, resolvedId]);
 
   if (isCompactViewport) {
-    const titleProps = {
-      id: resolvedId,
-      className: cn(
-        "text-base font-semibold leading-none tracking-tight",
-        className,
-      ),
-      ...props,
-    };
-    if (asChild) {
-      return (
-        <Slot ref={ref} {...titleProps}>
-          {children}
-        </Slot>
-      );
-    }
     return (
-      <h2 ref={ref} {...titleProps}>
+      <h2
+        ref={ref}
+        id={resolvedId}
+        className={cn("text-base font-semibold leading-none tracking-tight", className)}
+        {...props}
+      >
         {children}
       </h2>
     );
@@ -379,12 +271,8 @@ const DialogTitle = React.forwardRef<
   return (
     <DialogPrimitive.Title
       ref={ref}
-      asChild={asChild}
       {...(id === undefined ? {} : { id })}
-      className={cn(
-        "text-base font-semibold leading-none tracking-tight",
-        className,
-      )}
+      className={cn("text-base font-semibold leading-none tracking-tight", className)}
       {...props}
     >
       {children}
@@ -396,32 +284,23 @@ DialogTitle.displayName = "DialogTitle";
 const DialogDescription = React.forwardRef<
   React.ComponentRef<typeof DialogPrimitive.Description>,
   React.ComponentPropsWithoutRef<typeof DialogPrimitive.Description>
->(({ asChild, className, id, children, ...props }, ref) => {
+>(({ className, id, children, ...props }, ref) => {
   const { isCompactViewport, descriptionId, registerDescriptionId } =
     useResponsiveDialog();
   const resolvedId = id ?? descriptionId;
   React.useLayoutEffect(() => {
-    if (!isCompactViewport) {
-      return;
-    }
+    if (!isCompactViewport) return;
     return registerDescriptionId(resolvedId);
   }, [isCompactViewport, registerDescriptionId, resolvedId]);
 
   if (isCompactViewport) {
-    const descriptionProps = {
-      id: resolvedId,
-      className: cn("text-sm text-muted-foreground", className),
-      ...props,
-    };
-    if (asChild) {
-      return (
-        <Slot ref={ref} {...descriptionProps}>
-          {children}
-        </Slot>
-      );
-    }
     return (
-      <p ref={ref} {...descriptionProps}>
+      <p
+        ref={ref}
+        id={resolvedId}
+        className={cn("text-sm text-muted-foreground", className)}
+        {...props}
+      >
         {children}
       </p>
     );
@@ -429,7 +308,6 @@ const DialogDescription = React.forwardRef<
   return (
     <DialogPrimitive.Description
       ref={ref}
-      asChild={asChild}
       {...(id === undefined ? {} : { id })}
       className={cn("text-sm text-muted-foreground", className)}
       {...props}
@@ -442,12 +320,9 @@ DialogDescription.displayName = DialogPrimitive.Description.displayName;
 
 export {
   Dialog,
-  DialogOverlay,
-  DialogTrigger,
   DialogClose,
   DialogContent,
   DialogHeader,
-  DialogFooter,
   DialogTitle,
   DialogDescription,
 };

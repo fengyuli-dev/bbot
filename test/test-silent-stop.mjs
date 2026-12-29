@@ -1,11 +1,10 @@
 import { fixtureId } from "./fixture-id.mjs";
-import { withReview } from "./review-fixture.mjs";
+import { bootTeam } from "./team-fixture.mjs";
 import assert from "node:assert/strict";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { createFakePluginHost, makeThreadResponse } from "./fake-host.mjs";
 process.env.BB_TEAM_IDLE_RECHECK_MS = "20";
 const { default: plugin } = await import("../dist/server.js");
 
@@ -35,62 +34,25 @@ test("post-watcher silent stops park the job with its lead until someone acts", 
   const root = await mkdtemp(join(tmpdir(), "bb-team-lead-"));
   const skills = join(root, ".bbot", "roles");
   await writeSkills(skills);
-  const threads = new Map();
-  const sent = [];
+  t.after(() => rm(root, { recursive: true, force: true }));
   let onSend;
-  let n = 0;
-  let host = createFakePluginHost({
-    pluginId: "bbot",
+  const b = await bootTeam(t, plugin, {
+    root,
     agentSkillIds: ["agent-team-commands"],
-    sdk: {
-      projects: { list: async () => [{ id: "proj_test", name: "Workspace", sources: [{ path: root, isDefault: true }] }] },
-      providers: { list: async () => [] },
-      threads: {
-        get: async ({ threadId }) => {
-          const thread = threads.get(threadId);
-          if (!thread) throw Object.assign(new Error("missing"), { status: 404 });
-          return thread;
-        },
-        spawn: async (payload) => {
-          const thread = makeThreadResponse({ id: `thr_${++n}`, status: "idle", title: payload.title });
-          threads.set(thread.id, thread);
-          return thread;
-        },
-        send: async (payload) => {
-          sent.push(payload);
-          await onSend?.(payload);
-        },
-        update: async () => {},
-        stop: async () => {},
-        archive: async () => {},
-        events: { list: async () => [] },
+    threadSdk: ({ sent }) => ({
+      send: async (payload) => {
+        sent.push(payload);
+        // Only intercept the reply under test. Urgent lead digests may arrive concurrently.
+        if (payload.mode === "steer-if-active") await onSend?.(payload);
       },
-    },
+    }),
   });
-  t.after(async () => {
-    await host.harness.lifecycle.dispose();
-    await rm(root, { recursive: true, force: true });
-  });
-  await plugin(host.bb);
-  const db = host.bb.storage.database();
-  for (const [key, id] of [["chiefThreadId", "thr_chief"], ["relayThreadId", "thr_relay"]]) {
-    threads.set(id, makeThreadResponse({ id, status: "idle" }));
-    db.prepare("INSERT INTO strings (key, value) VALUES (?, ?)").run(key, id);
-  }
-  host = await host.harness.lifecycle.reload(plugin);
-  const live = host.bb.storage.database();
-  live.prepare("UPDATE meta SET value = 0 WHERE key = 'chiefStale'").run();
-  const cli = (argv, threadId) => withReview(host, argv, { threadId, projectId: "proj_test" });
-  const ok = async (argv, threadId) => {
-    const r = await cli(argv, threadId);
-    assert.equal(r.exitCode, 0, r.stderr);
-    return r.stdout;
-  };
-  const rpc = (method, input) => host.harness.behavior.callRpc(method, input);
+  let { host, live } = b;
+  const { threads, sent, cli, ok, rpc } = b;
   const id = "candidate-run";
   const detail = (taskId = id) => rpc("task_get", { id: taskId });
   const row = (taskId = id) => host.bb.storage.database().prepare("SELECT status, thread_id, silent_stops FROM tasks WHERE id = ?").get(taskId);
-  const running = async () => (await rpc("board", { includeArchived: false })).running;
+  const running = async () => (await rpc("board", { includeArchived: false })).tasks.filter((t) => t.kind === "task" && t.status === "running").length;
   const stopAlerts = (taskId) => host.bb.storage.database().prepare(`SELECT recipient, text FROM chief_inbox WHERE task_id = ?
     AND (text LIKE '%stopped without%' OR text LIKE '%moved up from%') ORDER BY id`).all(taskId);
 
@@ -116,11 +78,7 @@ test("post-watcher silent stops park the job with its lead until someone acts", 
     assert.deepEqual(errors, []);
   };
   const cycle = async (taskId = id) => { await turn("active", taskId); await turn("idle", taskId); };
-  const notices = () => host.harness.inspection.realtimeSignals.filter((s) => s.channel === "notice");
-  const userQuestions = async () => {
-    const { approvals, userReviews, concerns } = await rpc("dashboard", null);
-    return { approvals: approvals.length, reviews: userReviews, concerns: concerns.filter((c) => c.forUser).length };
-  };
+  const userQuestions = async () => (await rpc("attention", null)).asks;
 
   // A real files watcher runs only against the fixture's temporary directory.
   const watcher = JSON.parse(await ok(["watch", "--files", `local:${root}/result.end`, "--until", "1",
@@ -133,8 +91,6 @@ test("post-watcher silent stops park the job with its lead until someone acts", 
   assert.equal(finished.outcome, "success");
   assert.equal((await detail()).task.activeWatches, 0);
   assert.ok(sent.some((m) => m.threadId === originalWorker && sentText(m).startsWith(`[watch ${watcher.id} ·`)), "the watcher woke the worker");
-  assert.ok(notices().some((s) => s.payload.title === "Candidate result"), "the ordinary watcher notice fired");
-  const beforeNotices = notices();
   const beforeQuestions = await userQuestions();
 
   await cycle();
@@ -166,7 +122,6 @@ test("post-watcher silent stops park the job with its lead until someone acts", 
     await turn("idle");
   }
   assert.deepEqual(await userQuestions(), beforeQuestions);
-  assert.deepEqual(notices(), beforeNotices, "silent stops never add a user notice");
   const after = await detail();
   assert.deepEqual(after.activity.map((a) => a.text), parked.activity.map((a) => a.text),
     "three more wake/idle cycles must add nothing to the board Activity");
@@ -210,9 +165,9 @@ test("post-watcher silent stops park the job with its lead until someone acts", 
   // Exercise a persisted row that had already flapped several times on the previous build.
   live.prepare("UPDATE tasks SET silent_stops = 6, attention = ? WHERE id = ?")
     .run("Agent stopped without a board report. Last reply: Waiting for a message.", id);
-  host = await host.harness.lifecycle.reload(plugin);
+  await b.reload();
+  ({ host, live } = b);
   const legacy = await detail();
-  const afterReloadNotices = notices();
   await cycle();
   assert.equal(row().silent_stops, 6);
   assert.equal((await detail()).task.updatedAt, legacy.task.updatedAt);
@@ -257,7 +212,6 @@ test("post-watcher silent stops park the job with its lead until someone acts", 
   assert.equal(row().status, "running");
   assert.equal(row().silent_stops, 0, "the reply still recovers the stale wake");
   assert.deepEqual(await userQuestions(), beforeQuestions);
-  assert.deepEqual(notices(), afterReloadNotices);
 
   saveLegacyWake();
   await ok(["start", id], lead);
@@ -316,9 +270,7 @@ test("post-watcher silent stops park the job with its lead until someone acts", 
   assert.equal((await detail()).task.attention, "Waiting for the owner to restore access.");
   assert.match(await ok(["show", id]), /Job · Waiting on O-\d+'s lead/, "a block waits on the lead, not the user");
   assert.match(await ok(["status"]), /Jobs needing attention \(1\):\n- candidate-run/);
-  assert.equal(notices().length, 2, "each explicit block still publishes its notice after reload");
   // A failed incidental wake is recorded for the lead but keeps the explicit hold and its reason.
-  const failedAt = notices().length;
   await turn("active");
   {
     const { errors } = await host.harness.behavior.emitThreadEvent("thread.failed", {
@@ -332,7 +284,6 @@ test("post-watcher silent stops park the job with its lead until someone acts", 
   const failureNotes = (await detail()).activity.filter((a) => a.text.includes("transport closed"));
   assert.equal(failureNotes.length, 1, "the failure is recorded once in Activity");
   assert.match(failureNotes[0].text, /failed while on hold/);
-  assert.equal(notices().length, failedAt, "a failed wake on a held job adds no user notice");
   // A failure is urgent: the lead's mailbox is delivered at once, to the lead only.
   await settle();
   assert.deepEqual(host.bb.storage.database().prepare(
@@ -376,7 +327,8 @@ test("post-watcher silent stops park the job with its lead until someone acts", 
   await ok(["note", "Provider overload observed. Waiting for automatic retry.", "--task", id], lead);
   await ok(["note", "Blocked", "--task", id], lead);
   assert.equal((await detail()).activity[0].kind, "note", "the public Activity still shows a note");
-  host = await host.harness.lifecycle.reload(plugin);
+  await b.reload();
+  ({ host, live } = b);
   await turn("active");
   assert.equal(row().status, "running", "an informational note does not stop automatic retry");
   assert.equal((await detail()).task.attention, null);
@@ -426,7 +378,8 @@ test("post-watcher silent stops park the job with its lead until someone acts", 
     oldDb.prepare("UPDATE tasks SET attention = ? WHERE id = ?").run(lookalike, id);
     oldDb.prepare("INSERT INTO task_activity (task_id, at, actor, kind, text) VALUES (?, ?, ?, 'note', 'Blocked')")
       .run(id, Date.now(), "worker:" + worker);
-    host = await host.harness.lifecycle.reload(plugin);
+    await b.reload();
+  ({ host, live } = b);
     await turn("active");
     assert.equal(row().status, "needs_you", "the upgrade preserves an old same-status block");
     assert.equal((await detail()).task.attention, lookalike);
@@ -497,11 +450,10 @@ test("post-watcher silent stops park the job with its lead until someone acts", 
 
   // Regression (a missed deadline): silent stops nudge the worker directly so it can
   // submit `bb bbot done` even if the lead is wedged, and a provider permission prompt on a goal
-  // lead raises a notice and alerts the Chief (and @critic when enabled).
+  // lead alerts the Chief (and @critic when enabled).
   const nudges = sent.filter((m) => m.threadId === originalWorker && /ended your turn without a board action/.test(sentText(m)));
   assert.ok(nudges.length >= 1, "silent stop 1 of 3 nudges the worker thread directly");
 
-  const beforeLeadNotices = notices().length;
   const beforeChiefSends = sent.filter((m) => m.threadId === "thr_chief").length;
   const { errors: pendingErrors } = await host.harness.behavior.emitThreadEvent("interaction.pending", {
     thread: { id: lead },
@@ -509,7 +461,6 @@ test("post-watcher silent stops park the job with its lead until someone acts", 
   });
   assert.deepEqual(pendingErrors, []);
   await settle();
-  assert.ok(notices().length > beforeLeadNotices, "a lead permission prompt raises a user notice");
   assert.ok(
     sent.slice(beforeChiefSends).some((m) => m.threadId === "thr_chief" && new RegExp(String.raw`${fixtureId("O", 9)} lead is blocked on a provider permission prompt`).test(sentText(m))),
     "a lead permission prompt alerts the Chief",

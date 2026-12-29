@@ -11,6 +11,9 @@ export const windows = [
   { hours: 720, label: "30 days" },
 ] as const;
 
+export const fmtCount = (n: number): string =>
+  n >= 1000 ? `${(n / 1000).toFixed(n >= 10_000 ? 0 : 1)}k` : String(n);
+
 export function BoardHeader({ title, now, hours, pending, select }: {
   title: string; now: number; hours: number; pending: boolean; select: (hours: FlowWindowHours) => void;
 }) {

@@ -10,7 +10,7 @@
 import type { Database } from "better-sqlite3";
 import type { Task, Watch } from "./contract";
 import { TIME_ZONE } from "./site";
-import { minutes } from "./util";
+import { dbGeneration, minutes } from "./util";
 
 const EXTRA_BENCHMARK_KEYWORDS: string[] = /* @site benchmarkKeywords */ [];
 const BENCHMARK_RE = new RegExp(
@@ -116,6 +116,8 @@ export interface Estimate {
   pastMedian: boolean;
   /** Where the finish came from once past the median. */
   source: "median" | "watcher" | "longer similar jobs" | "none";
+  /** When it will have run longer than every job it is compared with. */
+  longestAt: number | null;
   done: boolean;
   text: string;
 }
@@ -134,19 +136,26 @@ export class Eta {
     },
   ) {}
 
+  private sampleCache: { key: string; at: number; nextExpiryAt: number; samples: Sample[] } | null = null;
+
   private samples(now: number): Sample[] {
+    const key = dbGeneration(this.db);
+    const cached = this.sampleCache;
+    if (cached && cached.key === key && now >= cached.at && now < cached.nextExpiryAt) return cached.samples;
     const rows = this.db
-      .prepare(`SELECT assignee, title, user_intro, review_mode, finished_at - started_at ms FROM tasks
+      .prepare(`SELECT assignee, title, user_intro, review_mode, finished_at, finished_at - started_at ms FROM tasks
         WHERE kind = 'task' AND status = 'done' AND started_at IS NOT NULL AND finished_at >= ? AND finished_at >= started_at
         ORDER BY finished_at, id`)
-      .all(now - WINDOW_MS) as { assignee: string | null; title: string; user_intro: string | null; review_mode: Task["reviewMode"]; ms: number }[];
-    return rows.map((r) => ({ reviewMode: r.review_mode, assignee: r.assignee, kind: workKind({ assignee: r.assignee, title: r.title, userIntro: r.user_intro }), ms: r.ms }));
+      .all(now - WINDOW_MS) as { assignee: string | null; title: string; user_intro: string | null; review_mode: Task["reviewMode"]; finished_at: number; ms: number }[];
+    const samples = rows.map((r) => ({ reviewMode: r.review_mode, assignee: r.assignee, kind: workKind({ assignee: r.assignee, title: r.title, userIntro: r.user_intro }), ms: r.ms }));
+    const nextExpiryAt = rows.length ? rows[0]!.finished_at + WINDOW_MS + 1 : Infinity;
+    this.sampleCache = { key, at: now, nextExpiryAt, samples };
+    return samples;
   }
 
   /** The durations an estimate for this job is drawn from. */
-  private pool(t: Task, now: number): { basis: Estimate["basis"]; kind: string; ms: number[] } {
+  private pool(t: Task, history: Sample[]): { basis: Estimate["basis"]; kind: string; ms: number[] } {
     const kind = workKind(t);
-    const history = this.samples(now);
     const matched = history.filter((s) => s.reviewMode === t.reviewMode);
     const all = matched.filter((s) => s.assignee === t.assignee).length >= MIN_SAMPLES ? matched : history;
     const recent = (rows: Sample[]) => rows.slice(-30).map((s) => s.ms);
@@ -160,10 +169,24 @@ export class Eta {
     return { basis: "none", kind, ms: [] };
   }
 
-  estimate(t: Task, now = Date.now(), depth = 0): Estimate {
-    const { basis, kind, ms } = this.pool(t, now);
+  /** One picture shares its watches and completed jobs across all running jobs. */
+  forPicture(now: number, watches: Watch[]) {
+    const estimates = new Map<string, Estimate>();
+    let history: Sample[] | undefined;
+    return (t: Task) => {
+      const known = estimates.get(t.id);
+      if (known) return known;
+      history ??= this.samples(now);
+      const e = this.estimate(t, now, 0, { history, watches });
+      estimates.set(t.id, e);
+      return e;
+    };
+  }
+
+  estimate(t: Task, now = Date.now(), depth = 0, picture?: { history: Sample[]; watches: Watch[] }): Estimate {
+    const { basis, kind, ms } = this.pool(t, picture?.history ?? this.samples(now));
     const med = median(ms);
-    const base = { taskId: t.id, kind, basis, n: ms.length, medianMs: med };
+    const base = { taskId: t.id, kind, basis, n: ms.length, medianMs: med, longestAt: t.startedAt !== null && ms.length ? t.startedAt + Math.max(...ms) : null };
     const none = { lowAt: null, highAt: null };
     const desc =
       basis === "similar" ? `similar ${kind} jobs by @${t.assignee}`
@@ -195,7 +218,8 @@ export class Eta {
         return { ...base, ...none, startAt, expectedAt: null, pastMedian: elapsed > med, source: "none", done: false,
           text: `addressing @critic review round ${t.reviewRounds} (ran ${dur(elapsed)}); no reliable estimate for review fixes` };
       // A scheduled wait can outlast the historical median even at the start.
-      const watched = this.deps.watches(t.id).filter((w) => w.phase === "watching" && w.etaAt && w.etaAt > now).map((w) => w.etaAt as number);
+      const own = picture ? picture.watches.filter((w) => w.taskId === t.id) : this.deps.watches(t.id);
+      const watched = own.filter((w) => w.phase === "watching" && w.etaAt && w.etaAt > now).map((w) => w.etaAt as number);
       const at = Math.max(...watched);
       if (at > startAt + med)
         return { ...base, ...none, startAt, expectedAt: at, pastMedian: elapsed > med, source: "watcher", done: false,
@@ -227,7 +251,7 @@ export class Eta {
       if (depth < 4)
         for (const d of t.blockedBy) {
           const dep = this.deps.get(d);
-          const e = dep ? this.estimate(dep, now, depth + 1) : null;
+          const e = dep ? this.estimate(dep, now, depth + 1, picture) : null;
           if (!e || e.expectedAt === null) unknownDep = true;
           else if (e.expectedAt > startAt) startAt = e.expectedAt;
           waits.push(d);
@@ -238,7 +262,7 @@ export class Eta {
       }
       const running = this.deps.running(t.assignee);
       if (running.length >= this.deps.maxParallel(t.assignee) && depth < 4) {
-        const ends = running.map((r) => this.estimate(r, now, depth + 1).expectedAt).filter((x): x is number => x !== null);
+        const ends = running.map((r) => this.estimate(r, now, depth + 1, picture).expectedAt).filter((x): x is number => x !== null);
         if (ends.length) startAt = Math.max(startAt, Math.min(...ends));
         waits.push(`a free @${t.assignee ?? "unassigned"} slot`);
       }

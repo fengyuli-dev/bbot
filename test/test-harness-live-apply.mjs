@@ -151,6 +151,7 @@ function makeHost() {
           threads.set(thread.id, thread);
           return thread;
         },
+        events: { list: async () => [] },
         send: async (args) => { sends.push(args); },
         stop: async () => {},
         archive: async ({ threadId }) => { archives.push(threadId); },
@@ -344,15 +345,12 @@ test("already-updated thread syncs workerHarness from live execution options wit
   assert.equal(after.pendingHarness, null);
 });
 
-for (const [level, override, unavailable] of [
+for (const [level, override] of [
   ["standard", "claude-opus-high"],
   ["light", "claude"],
   ["standard", null],
-  ["standard", "claude-opus-high", true],
 ]) {
-  const expected = unavailable ? "keeps the original worker if the override is unavailable"
-    : `starts a fresh worker with ${override ?? "a different pool profile"}`;
-  test(`second review of a ${level} job ${expected}`, async (t) => {
+  test(`second review of a ${level} job leaves its worker with the owner`, async (t) => {
     const { host, projectId, spawns } = makeHost();
     t.after(() => host.harness.lifecycle.dispose());
     await plugin(host.bb);
@@ -368,32 +366,15 @@ for (const [level, override, unavailable] of [
     const original = job();
     for (let round = 1; round <= 2; round++) {
       await cli(original.thread_id, "done", "--for-user", "Checked policy.", "--summary", "Checked sources.");
-      if (round === 2 && unavailable) {
-        host.bb.storage.database().prepare("UPDATE harnesses SET provider_id = 'offline' WHERE name = ?").run(original.harness);
-      }
       await cli(job().reviewer_thread_id, "review", "--changes", "Check the cited policy.");
     }
-    const fresh = job();
-    assert.equal(fresh.harness_reason, override && level === "standard" ? "Policy search connector" : null);
-    if (unavailable) {
-      assert.equal(fresh.thread_id, original.thread_id);
-      assert.equal(fresh.harness, original.harness);
-      assert.equal(fresh.step_ups, 0);
-      assert.equal(spawns.filter((s) => s.pluginMetadata?.role === "worker").length, 1);
-      return;
-    }
-    assert.notEqual(fresh.thread_id, original.thread_id);
-    assert.equal(fresh.worker_level, "standard");
-    assert.equal(fresh.step_ups, 1);
-    assert.equal(fresh.harness, original.harness);
-    if (override) {
-      assert.equal(fresh.worker_harness, original.harness);
-      const workers = spawns.filter((s) => s.pluginMetadata?.role === "worker");
-      assert.deepEqual(workers.map((s) => s.providerId), ["claude-code", "claude-code"]);
-      assert.equal(workers[1].reasoningLevel, workers[0].reasoningLevel);
-    } else {
-      assert.notEqual(fresh.worker_harness, original.worker_harness);
-    }
+    const settled = job();
+    assert.equal(settled.status, "needs_you");
+    assert.equal(settled.thread_id, original.thread_id);
+    assert.equal(settled.harness, original.harness);
+    assert.equal(settled.step_ups, 0);
+    assert.equal(settled.harness_reason, override && level === "standard" ? "Policy search connector" : null);
+    assert.equal(spawns.filter((s) => s.pluginMetadata?.role === "worker").length, 1);
   });
 }
 

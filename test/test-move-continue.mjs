@@ -1,10 +1,10 @@
-import { withReview } from "./review-fixture.mjs";
+import { bootTeam } from "./team-fixture.mjs";
 import assert from "node:assert/strict";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { createFakePluginHost, makeThreadResponse } from "./fake-host.mjs";
+import { makeThreadResponse } from "./fake-host.mjs";
 process.env.BB_TEAM_MOVE_CONTINUE_MS = "60";
 process.env.BB_TEAM_IDLE_RECHECK_MS = "20";
 const { default: plugin } = await import("../dist/server.js");
@@ -35,55 +35,17 @@ test("a directory switch continues the job instead of counting a silent stop", a
   const root = await mkdtemp(join(tmpdir(), "bb-team-move-"));
   const skills = join(root, ".bbot", "roles");
   await writeSkills(skills);
-  const threads = new Map();
-  const sent = [];
   const events = new Map();
-  let n = 0;
-  let host = createFakePluginHost({
-    pluginId: "bbot",
-    agentSkillIds: ["agent-team-commands"],
-    sdk: {
-      projects: { list: async () => [{ id: "proj_test", name: "Workspace", sources: [{ path: root, isDefault: true }] }] },
-      providers: { list: async () => [] },
-      threads: {
-        get: async ({ threadId }) => {
-          const thread = threads.get(threadId);
-          if (!thread) throw Object.assign(new Error("missing"), { status: 404 });
-          return thread;
-        },
-        spawn: async (payload) => {
-          const thread = makeThreadResponse({ id: `thr_${++n}`, status: "idle", title: payload.title });
-          threads.set(thread.id, thread);
-          return thread;
-        },
-        send: async (payload) => { sent.push(payload); },
-        update: async () => {},
-        stop: async () => {},
-        archive: async () => {},
-        events: {
-          // Newest first, as BB returns them with order "desc".
-          list: async ({ threadId, types }) => (types?.includes("system/operation") ? events.get(threadId) ?? [] : []),
-        },
+  const { host, threads, sent, ok } = await bootTeam(t, plugin, {
+    root, agentSkillIds: ["agent-team-commands"],
+    threadSdk: () => ({
+      events: {
+        // Newest first, as BB returns them with order "desc".
+        list: async ({ threadId, types }) => (types?.includes("system/operation") ? events.get(threadId) ?? [] : []),
       },
-    },
+    }),
   });
-  t.after(async () => {
-    await host.harness.lifecycle.dispose();
-    await rm(root, { recursive: true, force: true });
-  });
-  await plugin(host.bb);
-  const db = host.bb.storage.database();
-  for (const [key, id] of [["chiefThreadId", "thr_chief"], ["relayThreadId", "thr_relay"]]) {
-    threads.set(id, makeThreadResponse({ id, status: "idle" }));
-    db.prepare("INSERT INTO strings (key, value) VALUES (?, ?)").run(key, id);
-  }
-  host = await host.harness.lifecycle.reload(plugin);
-  host.bb.storage.database().prepare("UPDATE meta SET value = 0 WHERE key = 'chiefStale'").run();
-  const ok = async (argv, threadId) => {
-    const r = await withReview(host, argv, { threadId, projectId: "proj_test" });
-    assert.equal(r.exitCode, 0, r.stderr);
-    return r.stdout;
-  };
+  t.after(() => rm(root, { recursive: true, force: true }));
   const id = "move-job";
   const row = () => host.bb.storage.database().prepare("SELECT status, thread_id, silent_stops FROM tasks WHERE id = ?").get(id);
   await ok(["add", "Move job", "--name", id, "--to", "bench", "--level", "standard", "--for-user", "Run it.", "--start"], "thr_chief");

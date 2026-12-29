@@ -1,40 +1,32 @@
 // bbot — frontend entry.
 //
-// Surfaces: Tasks and Dashboard in the sidebar, a home-screen card,
-// a thread Info section, and toasts.
+// Surfaces: Tasks and Dashboard in the sidebar.
 import { EARLIER_PAGE, earlierTasksLabel, earlierTasksTooltip, taskReferences } from "./src/ui/plain";
-import { RailHeader, SidebarRail } from "./src/ui/sidebar-rail";
 import { DesignView } from "./src/ui/design-view";
 import { FlowView } from "./src/ui/flow-view";
-import { SITE_DASHBOARD_TABS } from "./src/ui/site-tabs";
-import { BRAND_NAME } from "./src/site";
+import { preloadSiteTabs, SITE_DASHBOARD_TABS } from "./src/ui/site-tabs";
 import { useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import {
   definePluginApp,
-  experimental_InfoSection as InfoSection,
-  experimental_THREAD_INFO_SECTION_GROUPS,
   useBbNavigate,
-  type ExperimentalThreadInfoProps,
   type PluginNavPanelProps,
 } from "@get-bb/plugin-sdk/app";
 import { type Goal, type Task, type TaskLink } from "./src/contract";
 import {
-  AnswerLinks,
+  AnswerLink,
   CONCEPT_A_VARS,
   Chip,
   Empty,
   ErrorLine,
   PANEL_PATH,
   AttentionPicture,
-  StateChip,
-  taskChip,
   StateGlyph,
-  TaskActivityLine,
-  roleLabel,
   taskTone,
   useAskChief,
+  useAttentionLive,
   useBoardRpc,
   useLive,
+  preloadLive,
   useViewNow,
   withoutIds,
   type UserQuestion,
@@ -50,21 +42,12 @@ import {
   ViewNow,
   taskTitle,
 } from "./src/ui/task-card";
-import { clockPT, goalPauseDetail, goalRow, partitionActiveTasks, pictureTimes, viewNow as viewNowOf } from "./src/ui/attention-words";
-import { MapView, mapHeaderInfo } from "./src/ui/map-view";
+import { clockPT, goalDetail, goalPauseDetail, partitionActiveTasks, pictureTimes } from "./src/ui/attention-words";
+import { MapView } from "./src/ui/map-view";
+import { visibleGraph } from "./src/ui/map-layout";
 import { STAGE_OF, taskLanes, type Lane, type Stage } from "./src/ui/task-lanes";
 import { OverviewView } from "./src/ui/team-view";
 import { QuietLeadTurns, mountQuietLeadTurns } from "./src/ui/quiet-lead-turns";
-import {
-  GoalStrip,
-  NowCard,
-  RowStatusSync,
-  TeamRowLine,
-  mountRowStatus,
-  useAttention,
-  useAttentionLive,
-  useSidebarAttention,
-} from "./src/ui/attention";
 import type { Attention, AttentionGoal } from "./src/attention";
 import { Icon } from "@/components/ui/icon";
 import { Input } from "@/components/ui/input";
@@ -79,10 +62,24 @@ const VIEWS: { id: View; label: string }[] = [
 
 // ---------------------------------------------------------------- page
 
+/** Load sidebar page data after the app shell mounts, before the user opens a page. */
+function PageDataPrefetch() {
+  const rpc = useBoardRpc();
+  useEffect(() => {
+    preloadLive("board:compact", () => rpc.call("board", { includeArchived: false, compact: true }));
+    preloadLive("attention", () => rpc.call("attention", null));
+    preloadLive("dashboard", () => rpc.call("dashboard", null));
+    preloadLive("feed:200", () => rpc.call("feed", { limit: 200 }));
+    preloadLive("flow_map:168", () => rpc.call("flow_map", { windowHours: 168 }));
+    preloadSiteTabs(rpc);
+    preloadLive("harness_list", () => rpc.call("harness_list", null));
+  }, [rpc]);
+  return null;
+}
+
 function DashboardPage() {
   // "How it works" answers how the team is designed to work and whether it does; "Messages" is
   // the message-level drill-down. Optional site tabs follow when configured.
-  // Who runs which job, and on which model, is left to the sidebar and Tasks.
   return (
     <Tabs defaultValue="design" style={CONCEPT_A_VARS} className="flex h-full min-h-0 min-w-0 flex-1 flex-col bg-[var(--ca-page)]">
       <div className="shrink-0 border-b border-border-seam bg-card px-4 py-1.5">
@@ -134,8 +131,8 @@ function BoardPage({ subPath }: PluginNavPanelProps) {
   };
   const closeTask = () => navigate.toPluginPanel(PANEL_PATH, { subPath: "", replace: true });
 
-  const board = useLive(() => rpc.call("board", { includeArchived: false, compact: true }), []);
   const attention = useAttentionLive();
+  const board = useLive(() => rpc.call("board", { includeArchived: false, compact: true }), [attention.names], { cacheKey: "board:compact" });
   // Finish times expire on the viewer's clock, without waiting for a refetch.
   const viewNow = useViewNow(pictureTimes(attention.data), attention.data?.now ?? 0);
   const jobs = useMemo(
@@ -158,7 +155,7 @@ function BoardPage({ subPath }: PluginNavPanelProps) {
     for (const a of attention.data?.asks ?? []) {
       const q: UserQuestion = {
         text: resolve(a.text),
-        place: { key: a.threadId ?? "chief", label: withoutIds(a.place), threadId: a.threadId },
+        place: { label: withoutIds(a.place), threadId: a.threadId },
         since: a.since,
       };
       if (a.taskId && visible.has(a.taskId)) asks.set(a.taskId, [...(asks.get(a.taskId) ?? []), q]);
@@ -251,7 +248,7 @@ function TasksView({
   loose,
   onOpenTask,
 }: {
-  data: { tasks: Task[]; goals: Goal[]; links: TaskLink[]; chief: { threadId: string | null } } | null;
+  data: { tasks: Task[]; goals: Goal[]; links: TaskLink[] } | null;
   attention: Attention | null;
   error: string | null;
   asks: UserAsks;
@@ -260,6 +257,7 @@ function TasksView({
   onOpenTask: (id: string) => void;
 }) {
   const [query, setQuery] = useState("");
+  const [goalView, setGoalView] = useState<"columns" | "map">("columns");
   const [showFinished, setShowFinished] = useState(false);
   const [expandedQuiet, setExpandedQuiet] = useState<ReadonlySet<string>>(() => new Set());
   const searchRef = useRef<HTMLInputElement>(null);
@@ -352,6 +350,7 @@ function TasksView({
     <LaneCard
       key={l.key}
       lane={l}
+      view={l.goal ? goalView : "columns"}
       attention={attention}
       attentionGoal={l.goal ? attentionByGoal.get(`g${l.goal.id}`) ?? null : null}
       goalQuestions={l.goal ? goalAsks.get(`g${l.goal.id}`) ?? [] : []}
@@ -456,30 +455,63 @@ function TasksView({
           ) : null}
         </div>
 
-        <div
-          aria-label="Map line legend"
-          className="ml-auto hidden items-center gap-3.5 text-[12px] text-muted-foreground @[820px]/board:group-has-[[data-map-line]]/board:flex"
-        >
-          <span className="hidden group-has-[[data-map-line=needs]]/board:inline-flex items-center gap-1.5">
-            <svg width="20" height="8" aria-hidden>
-              <line x1="0" y1="4" x2="14" y2="4" stroke="var(--ca-edge)" strokeWidth="1.4" />
-              <polygon points="14,1.5 19.5,4 14,6.5" fill="var(--ca-edge)" />
-            </svg>
-            needed by
-          </span>
-          <span className="hidden group-has-[[data-map-line=feeds]]/board:inline-flex items-center gap-1.5">
-            <svg width="20" height="8" aria-hidden>
-              <line x1="0" y1="4" x2="14" y2="4" stroke="var(--ca-edge)" strokeWidth="1.4" strokeDasharray="4 2.5" />
-              <polygon points="14,1.5 19.5,4 14,6.5" fill="var(--ca-edge)" />
-            </svg>
-            used or replaced by
-          </span>
-          <span className="hidden group-has-[[data-map-line=related]]/board:inline-flex items-center gap-1.5">
-            <svg width="18" height="8" aria-hidden>
-              <line x1="0" y1="4" x2="17" y2="4" stroke="var(--ca-edge)" strokeWidth="1.4" strokeDasharray="1.8 2.8" />
-            </svg>
-            related
-          </span>
+        <div className="ml-auto flex items-center gap-3">
+          <div
+            aria-label="Map line legend"
+            className="hidden items-center gap-3.5 text-[12px] text-muted-foreground @[820px]/board:group-has-[[data-map-line]]/board:flex"
+          >
+            <span className="hidden group-has-[[data-map-line=needs]]/board:inline-flex items-center gap-1.5">
+              <svg width="20" height="8" aria-hidden>
+                <line x1="0" y1="4" x2="14" y2="4" stroke="var(--ca-edge)" strokeWidth="1.4" />
+                <polygon points="14,1.5 19.5,4 14,6.5" fill="var(--ca-edge)" />
+              </svg>
+              needed by
+            </span>
+            <span className="hidden group-has-[[data-map-line=feeds]]/board:inline-flex items-center gap-1.5">
+              <svg width="20" height="8" aria-hidden>
+                <line x1="0" y1="4" x2="14" y2="4" stroke="var(--ca-edge)" strokeWidth="1.4" strokeDasharray="4 2.5" />
+                <polygon points="14,1.5 19.5,4 14,6.5" fill="var(--ca-edge)" />
+              </svg>
+              used or replaced by
+            </span>
+            <span className="hidden group-has-[[data-map-line=related]]/board:inline-flex items-center gap-1.5">
+              <svg width="18" height="8" aria-hidden>
+                <line x1="0" y1="4" x2="17" y2="4" stroke="var(--ca-edge)" strokeWidth="1.4" strokeDasharray="1.8 2.8" />
+              </svg>
+              related
+            </span>
+          </div>
+
+          <div
+            role="group"
+            aria-label="View mode"
+            className="inline-flex shrink-0 rounded-[6px] bg-surface-recessed p-[2px]"
+          >
+            {(["columns", "map"] as const).map((k) => (
+              <button
+                key={k}
+                type="button"
+                aria-pressed={goalView === k}
+                onClick={() => setGoalView(k)}
+                className={cn(
+                  "flex cursor-pointer items-center gap-1 rounded-[5px] border px-2 py-[2px] text-[12px] leading-4 transition-colors focus-visible:outline-2 focus-visible:outline-offset-[1px] focus-visible:outline-ring",
+                  goalView === k
+                    ? "border-[var(--ca-frame)] bg-card font-semibold text-foreground"
+                    : "border-transparent font-medium text-muted-foreground hover:text-foreground",
+                )}
+              >
+                {k === "map" ? (
+                  <Icon name="Workflow" className="size-3" />
+                ) : (
+                  <svg aria-hidden width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4">
+                    <rect x="1.5" y="2" width="13" height="12" rx="2" />
+                    <path d="M6 2v12m4-12v12" />
+                  </svg>
+                )}
+                <span>{k === "map" ? "Map" : "Columns"}</span>
+              </button>
+            ))}
+          </div>
         </div>
       </div>
 
@@ -487,7 +519,7 @@ function TasksView({
       <div className="min-h-0 flex-1 overflow-y-auto bg-[var(--ca-page)] px-4 py-3">
         <div className="mx-auto flex w-full flex-col gap-2.5">
           <ErrorLine error={error} />
-          {loose.length > 0 ? <Questions items={loose} onOpenTask={onOpenTask} /> : null}
+          {loose.length > 0 ? <Questions items={loose} /> : null}
           {!activeGoals.length && !quietGoals.length && !doneOther && !finished.length ? (
             <Empty>{query ? "No matches. Try another name." : "Ask the Chief to add a task."}</Empty>
           ) : null}
@@ -608,7 +640,7 @@ function QuietGoalTile({
   const pillState = state === "failed" || state === "stalled" || state === "running" || state === "waiting"
     ? state : g.leadWaitReason && !g.userHoldReason ? "waiting" : "idle";
   const pillTitle = attentionGoal && attention
-    ? goalRow(attentionGoal, attention, now).detail
+    ? goalDetail(attentionGoal, attention, now)
     : goalPauseDetail({
         hold: g.userHoldReason && withoutIds(g.userHoldReason),
         leadWaitReason: g.leadWaitReason && withoutIds(g.leadWaitReason),
@@ -707,6 +739,7 @@ function OtherWorkDoneCard({ lane, onOpenTask }: { lane: Lane; onOpenTask: (id: 
 
 function LaneCard({
   lane,
+  view,
   attention,
   attentionGoal,
   goalQuestions,
@@ -719,6 +752,7 @@ function LaneCard({
   onCollapseQuiet,
 }: {
   lane: Lane;
+  view: "columns" | "map";
   attention: Attention | null;
   attentionGoal: AttentionGoal | null;
   goalQuestions: UserQuestion[];
@@ -731,7 +765,7 @@ function LaneCard({
   onCollapseQuiet?: () => void;
 }) {
   const o = lane.goal;
-  const [tab, setTab] = useState<"map" | "columns">(o ? "map" : "columns");
+  const tab = o ? view : "columns";
   const [expanded, setExpanded] = useState<boolean | null>(null);
   const [showAllMap, setShowAllMap] = useState(false);
   const [limit, setLimit] = useState(DEFAULT_DONE_LIMIT);
@@ -785,17 +819,17 @@ function LaneCard({
   const onlyBacklog = next.length > 0 && next.every((t) => t.status === "backlog");
 
   const mapShowAll = stackedInfo.stacked ? false : showAllMap;
-  const mapInfo = useMemo(
-    () => (open && tab === "map" && o ? mapHeaderInfo(lane.tasks, links, mapShowAll) : null),
+  const hiddenTasks = useMemo(
+    () => (open && tab === "map" && o ? visibleGraph(lane.tasks, links, mapShowAll).hiddenTasks : null),
     [open, tab, o, lane.tasks, links, mapShowAll],
   );
 
   // In stacked mode the map reports the full strip (folded finished cards plus hidden earlier ones).
   // The map's own layout never depends on this value, so expanding cannot oscillate.
   const stripTasks = useMemo(() => {
-    if (!mapInfo) return [];
-    return stackedInfo.stacked ? stackedInfo.strip : mapInfo.hiddenTasks;
-  }, [mapInfo, stackedInfo]);
+    if (!hiddenTasks) return [];
+    return stackedInfo.stacked ? stackedInfo.strip : hiddenTasks;
+  }, [hiddenTasks, stackedInfo]);
 
   const totalForBar = Math.max(1, total);
   const segYou = (Math.min(total, needsYouCount) / totalForBar) * 100;
@@ -841,7 +875,7 @@ function LaneCard({
             state={attentionGoal.state}
             title={
               attention
-                ? goalRow(attentionGoal, attention, viewNow).detail
+                ? goalDetail(attentionGoal, attention, viewNow)
                 : goalPauseDetail(attentionGoal)
             }
           />
@@ -928,46 +962,13 @@ function LaneCard({
             </span>
           ) : null}
         </div>
-
-        {open && total > 0 && o ? (
-          <div
-            role="group"
-            aria-label="View mode"
-            className="ml-auto inline-flex shrink-0 rounded-[6px] bg-surface-recessed p-[2px]"
-          >
-            {(["map", "columns"] as const).map((k) => (
-              <button
-                key={k}
-                type="button"
-                aria-pressed={tab === k}
-                onClick={() => setTab(k)}
-                className={cn(
-                  "flex cursor-pointer items-center gap-1 rounded-[5px] border px-2 py-[2px] text-[12px] leading-4 transition-colors focus-visible:outline-2 focus-visible:outline-offset-[1px] focus-visible:outline-ring",
-                  tab === k
-                    ? "border-[var(--ca-frame)] bg-card font-semibold text-foreground"
-                    : "border-transparent font-medium text-muted-foreground hover:text-foreground",
-                )}
-              >
-                {k === "map" ? (
-                  <Icon name="Workflow" className="size-3" />
-                ) : (
-                  <svg aria-hidden width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4">
-                    <rect x="1.5" y="2" width="13" height="12" rx="2" />
-                    <path d="M6 2v12m4-12v12" />
-                  </svg>
-                )}
-                <span>{k === "map" ? "Map" : "Columns"}</span>
-              </button>
-            ))}
-          </div>
-        ) : null}
       </header>
 
       {open ? (
         <>
           {goalQuestions.length > 0 ? (
             <div className="border-b border-[var(--ca-you-line)] bg-[var(--ca-you-fill)] px-3 py-2">
-              <Questions items={goalQuestions} compact onOpenTask={onOpenTask} />
+              <Questions items={goalQuestions} compact />
             </div>
           ) : null}
           <div className="p-3">
@@ -1127,17 +1128,7 @@ function LaneCard({
   );
 }
 
-function Questions({
-  items,
-  task,
-  compact = false,
-  onOpenTask,
-}: {
-  items: UserQuestion[];
-  task?: Task;
-  compact?: boolean;
-  onOpenTask: (id: string) => void;
-}) {
+function Questions({ items, compact = false }: { items: UserQuestion[]; compact?: boolean }) {
   const navigate = useBbNavigate();
   const now = useContext(ViewNow);
   if (compact) {
@@ -1176,20 +1167,11 @@ function Questions({
   }
   return (
     <div className="[[aria-hidden=true]_&]:invisible rounded-[8px] border border-[var(--ca-you-line)] bg-[var(--ca-you-fill)] px-3 py-2 text-[13px] leading-[19px]">
-      {task ? (
-        <button
-          type="button"
-          onClick={() => onOpenTask(task.id)}
-          className="cursor-pointer text-left font-semibold text-foreground hover:underline"
-        >
-          {withoutIds(task.title)}
-        </button>
-      ) : null}
       {items.map(({ text, place }, i) => (
         <div key={i} className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1">
           <p className="min-w-0 whitespace-pre-wrap text-foreground [overflow-wrap:anywhere]">{text}</p>
           <span className="shrink-0 text-[12.5px] font-semibold text-[var(--ca-you-text)]">
-            <AnswerLinks sentence places={[place]} />
+            <AnswerLink sentence place={place} />
           </span>
         </div>
       ))}
@@ -1197,70 +1179,7 @@ function Questions({
   );
 }
 
-function ThreadTaskSection({ threadId }: ExperimentalThreadInfoProps) {
-  const rpc = useBoardRpc();
-  const navigate = useBbNavigate();
-  const { data } = useLive(() => rpc.call("task_forThread", { threadId }), [threadId]);
-  const attention = useAttention();
-  if (!data?.role) return null;
-  const cleanRole = roleLabel(data.role);
-  if (!data.task) {
-    return (
-      <InfoSection label={BRAND_NAME}>
-        <button
-          type="button"
-          style={CONCEPT_A_VARS}
-          className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-[6px] border border-border-hairline bg-surface-recessed/40 px-2.5 py-2 text-left text-[13px] transition-colors hover:border-[var(--ca-slate)] hover:bg-state-hover focus-visible:outline-2 focus-visible:outline-offset-[1px] focus-visible:outline-ring"
-          onClick={() => navigate.toPluginPanel(PANEL_PATH)}
-        >
-          <span className="font-medium text-foreground">{data.role === "chief" ? "Chief" : `${cleanRole}'s desk`}</span>
-          <span className="text-[12px] font-medium text-foreground">Open Tasks →</span>
-        </button>
-      </InfoSection>
-    );
-  }
-  const t = data.task;
-  // Same state source as the goal strip, sidebar row, board and dialog.
-  const asked: UserAsks = new Map(attention?.asks.some((x) => x.taskId === t.id) ? [[t.id, []]] : []);
-  const chip = taskChip(t, asked, attention, viewNowOf(attention));
-  return (
-    <InfoSection label={BRAND_NAME}>
-      <button
-        type="button"
-        style={CONCEPT_A_VARS}
-        className="flex w-full cursor-pointer flex-col gap-1.5 rounded-[6px] border border-border-hairline bg-surface-recessed/40 px-2.5 py-2 text-left transition-colors hover:border-[var(--ca-slate)] hover:bg-state-hover focus-visible:outline-2 focus-visible:outline-offset-[1px] focus-visible:outline-ring"
-        onClick={() => navigate.toPluginPanel(PANEL_PATH, { subPath: t.id })}
-      >
-        <span className="flex items-start gap-2">
-          <span className="min-w-0 flex-1 line-clamp-2 text-[13px] font-medium leading-[18px] text-foreground">
-            {withoutIds(t.title)}
-          </span>
-        </span>
-        <span className="flex items-center justify-between gap-2 text-[12px] text-muted-foreground">
-          <span>{cleanRole}</span>
-          {chip ? <StateChip compact status={t.status} tone={chip.tone} label={chip.label} glyph={chip.glyph} title={chip.title} /> : null}
-        </span>
-        {(t.kind === "goal" ||
-          (chip?.glyph !== "run" &&
-            ((t.status === "needs_you" && Boolean(t.heldBy || t.attention)) ||
-              (t.status !== "running" && t.blockedBy.length > 0)))) && (
-          <TaskActivityLine task={t} running={chip?.glyph === "run"} />
-        )}
-        <span className="text-[12px] font-medium text-foreground">View details →</span>
-      </button>
-    </InfoSection>
-  );
-}
-
 export default definePluginApp((app) => {
-  app.slots.experimental_sidebarNavigation({
-    id: "rail",
-    title: "Roomier rail",
-    description: "BB icons with larger click targets",
-    placement: "rail",
-    component: SidebarRail,
-    headerComponent: RailHeader,
-  });
   app.slots.navPanel({
     id: "board",
     title: "Tasks",
@@ -1275,23 +1194,6 @@ export default definePluginApp((app) => {
     path: "dashboard",
     component: DashboardPage,
   });
-  // What needs the user, what runs and when it finishes, what is stuck (src/ui/attention.tsx).
-  app.slots.homepageSection({ id: "agent-team-commands", title: "Now", component: NowCard });
-  app.slots.experimental_threadHeaderRow({ id: "goal-strip", order: 0, component: GoalStrip });
-  app.slots.experimental_threadRowMetadata<Attention | null>({
-    id: "team-status",
-    order: 0,
-    useData: useSidebarAttention,
-    component: TeamRowLine,
-  });
-  app.contentScripts.register({ id: "team-row-status", mount: mountRowStatus });
-  app.slots.experimental_appOverlay({ id: "team-row-status", component: RowStatusSync });
-  app.slots.experimental_threadInfoSection({
-    id: "board-task",
-    group: experimental_THREAD_INFO_SECTION_GROUPS.related,
-    order: 5,
-    component: ThreadTaskSection,
-  });
   app.contentScripts.register({
     id: "quiet-lead-turns",
     mount: mountQuietLeadTurns,
@@ -1300,4 +1202,5 @@ export default definePluginApp((app) => {
     id: "quiet-lead-turns",
     component: QuietLeadTurns,
   });
+  app.slots.experimental_appOverlay({ id: "page-data-prefetch", component: PageDataPrefetch });
 });

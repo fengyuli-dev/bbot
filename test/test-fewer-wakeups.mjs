@@ -1,68 +1,24 @@
-import { withReview } from "./review-fixture.mjs";
+import { bootTeam } from "./team-fixture.mjs";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { createFakePluginHost, makeThreadResponse } from "./fake-host.mjs";
+import { makeThreadResponse } from "./fake-host.mjs";
 import plugin from "../dist/server.js";
 
 const settle = () => new Promise((resolve) => setTimeout(resolve, 60));
 const text = (m) => m.input.map((b) => b.text).join("\n");
 
 async function boot(t, { workspaceRoot } = {}) {
-  const threads = new Map();
-  const spawned = [];
-  const sent = [];
-  let host = createFakePluginHost({
-    pluginId: "bbot",
-    sdk: {
-      projects: { list: async () => [{ id: "proj_test", name: "Workspace", sources: workspaceRoot ? [{ path: workspaceRoot, isDefault: true }] : [] }] },
-      providers: { list: async () => [] },
-      threads: {
-        get: async ({ threadId }) => {
-          const thread = threads.get(threadId);
-          if (!thread) throw Object.assign(new Error("missing"), { status: 404 });
-          return thread;
-        },
-        spawn: async (payload) => {
-          const thread = makeThreadResponse({ id: `thr_${spawned.length + 1}`, status: "idle", title: payload.title });
-          spawned.push({ thread, ...payload });
-          threads.set(thread.id, thread);
-          return thread;
-        },
-        send: async (message) => { sent.push(message); },
-        update: async () => {},
-        archive: async () => {},
-        stop: async () => {},
-        events: { list: async () => [] },
-        promptHistory: async () => [],
-        queuedMessages: { list: async () => [], delete: async () => {} },
-      },
-    },
-  });
-  t.after(async () => host.harness.lifecycle.dispose());
-  await plugin(host.bb);
-  const db = host.bb.storage.database();
-  for (const [key, id] of [["chiefThreadId", "thr_chief"], ["relayThreadId", "thr_relay"]]) {
-    threads.set(id, makeThreadResponse({ id, status: "idle" }));
-    db.prepare("INSERT INTO strings (key, value) VALUES (?, ?)").run(key, id);
-  }
-  host = await host.harness.lifecycle.reload(plugin);
-  const live = host.bb.storage.database();
-  live.prepare("UPDATE meta SET value = 0 WHERE key = 'chiefStale'").run();
-  const ok = async (argv, threadId) => {
-    const result = await withReview(host, argv, { threadId, projectId: "proj_test" });
-    assert.equal(result.exitCode, 0, result.stderr);
-    return result.stdout;
-  };
+  const f = await bootTeam(t, plugin, { root: workspaceRoot });
   const tickService = async (name) => {
-    const service = host.harness.behavior.runService(name);
+    const service = f.host.harness.behavior.runService(name);
     await settle();
     service.controller.abort();
     await service.done;
   };
-  return { host, live, threads, spawned, sent, ok, tickService };
+  return { ...f, tickService };
 }
 
 test("Row 1: non-urgent skill/rule broadcasts defer to next natural wake, never duplicate per thread, and urgent rules wake at once", async (t) => {
@@ -221,7 +177,7 @@ test("Row 2: goal inbox sends urgent lines at once and holds routine lines 15 mi
 });
 
 test("Row 4: one overdue watch notice per state (card flagged thereafter) and intermediate states are opt-in", async (t) => {
-  const { live, threads, sent, ok, tickService } = await boot(t);
+  const { live, threads, sent, ok, tickService, host } = await boot(t);
   const added = await ok(["goal", "add", "Quiet watches", "--title", "Quiet watches"], "thr_chief");
   const lead = added.match(/@thread:(\S+)/)[1];
 
@@ -253,7 +209,7 @@ test("Row 4: one overdue watch notice per state (card flagged thereafter) and in
   assert.equal(doneWakes.length, 1, "default watch wakes immediately on terminal completion");
   assert.match(text(doneWakes[0]), /FINISHED \(success\)/);
 
-  // 2) Overdue notice: fires ONCE per state, then card stays flagged (overdueWatches === 1) with zero repeat wakes.
+  // 2) Overdue notice: fires ONCE per state, with zero repeat wakes.
   const now = Date.now();
   live.prepare(`INSERT INTO watches (id, kind, target, label, task_id, thread_id, interval_sec, eta_at,
     phase, state, next_check_at, created_at) VALUES ('w_late', 'slurm', '999', 'Slurm 999', 'job-a', ?, 300, ?, 'watching', 'RUNNING', ?, ?)`)
@@ -271,8 +227,8 @@ test("Row 4: one overdue watch notice per state (card flagged thereafter) and in
   const overdue2 = sent.slice(beforeOverdue2).filter((m) => m.threadId === workerA && text(m).includes("OVERDUE"));
   assert.equal(overdue2.length, 0, "no repeat overdue wake while state is still RUNNING");
 
-  const shown = JSON.parse(await ok(["show", "job-a", "--json"], workerA));
-  assert.equal(shown.task.overdueWatches, 1, "task card exposes overdueWatches = 1 while overdue");
+  const shown = await host.harness.behavior.callRpc("task_get", { id: "job-a" });
+  assert.ok(shown.watches.some((w) => w.id === "w_late" && w.overdue));
 
   // If state changes to a new non-terminal state (still overdue), ONE overdue notice fires for the new state.
   live.prepare("UPDATE watches SET state = 'COMPLETING' WHERE id = 'w_late'").run();

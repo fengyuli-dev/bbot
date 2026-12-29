@@ -4,7 +4,7 @@ import { useBbNavigate } from "@get-bb/plugin-sdk/app";
 import type { Concern, Goal, Task } from "../contract";
 import type { Attention, AttentionGoal } from "../attention";
 import { RunningJobs, ViewNow, shortWait, taskTitle } from "./task-card";
-import { ahead, clockPT, finishPT, partitionActiveTasks } from "./attention-words";
+import { STALLED_TOOLTIP, ahead, clockPT, finishPT, partitionActiveTasks, stuckReasonFor } from "./attention-words";
 import { activityLabel, previewText, foldActivity, taskReferences } from "./plain";
 import { Icon } from "@/components/ui/icon";
 import { cn } from "@/lib/utils";
@@ -38,8 +38,8 @@ export function OverviewView({
   const navigate = useBbNavigate();
   const jobs = useContext(RunningJobs);
   const now = useContext(ViewNow);
-  const dash = useLive(() => rpc.call("dashboard", null), []);
-  const feed = useLive(() => rpc.call("feed", { limit: 200 }), []);
+  const dash = useLive(() => rpc.call("dashboard", null), [], { cacheKey: "dashboard" });
+  const feed = useLive(() => rpc.call("feed", { limit: 200 }), [], { cacheKey: "feed:200" });
   const [who, setWho] = useState("");
   const [showAllResults, setShowAllResults] = useState(false);
   const [showAllFeed, setShowAllFeed] = useState(false);
@@ -112,6 +112,7 @@ export function OverviewView({
 
   return (
     <div className="@container/overview mx-auto flex w-full flex-col gap-2.5 px-4 py-3">
+      <ErrorLine error={dash.error ?? board.error} />
       <div className="grid grid-cols-2 gap-2 @[520px]/overview:grid-cols-3 @[980px]/overview:grid-cols-[repeat(6,minmax(0,1fr))_1.6fr]">
         <div
           className={cn(
@@ -296,7 +297,11 @@ export function OverviewView({
                                     <span className="line-clamp-2 text-[13px] font-[550] leading-[18px] text-foreground [overflow-wrap:anywhere]">
                                       {taskTitle(t)}
                                     </span>
-                                    {wait ? (
+                                    {j?.overdue ? (
+                                      <span className="mt-0.5 line-clamp-2 text-[12px] leading-4 text-[var(--ca-stuck-text)] [overflow-wrap:anywhere]">
+                                        {stuckReasonFor(attention, t.id) ?? STALLED_TOOLTIP}
+                                      </span>
+                                    ) : wait ? (
                                       <span className="mt-0.5 flex items-start gap-1 text-[12px] leading-4 text-muted-foreground">
                                         <Icon name="Clock" className="mt-[2px] size-3 shrink-0" />
                                         <span className="line-clamp-2 [overflow-wrap:anywhere]">Waiting on {wait}</span>
@@ -314,7 +319,7 @@ export function OverviewView({
                                     {j?.overdue ? (
                                       <span
                                         className="block text-[12px] font-medium text-[var(--ca-stuck-text)]"
-                                        title="Taking longer than usual with no recent activity"
+                                        title={stuckReasonFor(attention, t.id) ?? STALLED_TOOLTIP}
                                       >
                                         stalled
                                       </span>

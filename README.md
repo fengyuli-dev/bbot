@@ -8,9 +8,9 @@ By default, a separate reviewer checks each job against its instructions and sen
 incomplete work. The lead or Chief asks you when the team needs a decision or your rules
 require approval.
 
-![Tasks showing two running jobs and one finished job for a single goal](docs/screenshots/goal-map.png)
+![Tasks in Columns view showing two running jobs and one finished job for a single goal](docs/screenshots/tasks.png)
 
-The **Tasks** page shows each goal with its jobs and their status.
+The **Tasks** page opens on **Columns**, with a **Map** switch to see how jobs depend on each other.
 
 ## Install
 

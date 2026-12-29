@@ -5,8 +5,7 @@ import { CRITIC_SIGNOFF, GOAL_SLUG, LEVELS, toGoalLevel, type Approval, type Lin
 import type { MemberSkill, TeamSkills } from "./skills";
 import { capacityDueAt, nextCapacityClock, progressSchedule, type CapacityRow, type ProgressRow } from "./progress";
 import { assertReadableText, findInternalIds, sanitizeDerivedSlug, type ReadableLookup } from "./readable-names";
-import { TIME_ZONE } from "./site";
-import { clip } from "./util";
+import { clip, dbGeneration } from "./util";
 
 export const TEAM_MIGRATIONS = [
   `ALTER TABLE tasks ADD COLUMN assignee TEXT`,
@@ -523,72 +522,45 @@ export interface ResolvedHarness {
 }
 
 export const MEMORY_MAX = 6000;
-export const TZ = TIME_ZONE;
-
 
 /** Starting team before the team skills load; names, missions and instructions then come from the team-<member> skills. */
-const SEED: Omit<Specialist, "createdAt" | "updatedAt" | "running" | "harness" | "deskThreadId" | "source" | "skillPath">[] = [
+const SEED: Pick<Specialist, "handle" | "name" | "mission" | "reviewMode" | "maxParallel">[] = [
   {
     handle: "rollout",
     name: /* @site rolloutName */ "Release engineer",
     mission:
       /* @site rolloutMission */ "Coordinate staged releases and verify deployments.",
-    instructions: "",
-    providerId: null,
-    model: null,
     reviewMode: "agent",
     maxParallel: 2,
-    memory: "",
-    enabled: true,
   },
   {
     handle: "bench",
     name: "Benchmarker",
     mission:
       /* @site benchMission */ "Run reproducible benchmarks and compare performance.",
-    instructions: "",
-    providerId: null,
-    model: null,
     reviewMode: "agent",
     maxParallel: 2,
-    memory: "",
-    enabled: true,
   },
   {
     handle: "writer",
     name: "Report writer",
     mission: /* @site writerMission */ "Keep project reports current and link the evidence.",
-    instructions: "",
-    providerId: null,
-    model: null,
     reviewMode: "agent",
     maxParallel: 1,
-    memory: "",
-    enabled: true,
   },
   {
     handle: "critic",
     name: "Critic",
     mission: "Reviews every finished task and oversees the whole team, the Chief included, against the user's goals.",
-    instructions: "",
-    providerId: null,
-    model: null,
     reviewMode: "none",
     maxParallel: 3,
-    memory: "",
-    enabled: true,
   },
   {
     handle: "ops",
     name: "Workspace operator",
     mission: "Workspace upkeep: worktree cleanup, root-checkout sync, skills and instruction maintenance, local tooling.",
-    instructions: "",
-    providerId: null,
-    model: null,
     reviewMode: "agent",
     maxParallel: 3,
-    memory: "",
-    enabled: true,
   },
 ];
 
@@ -618,6 +590,9 @@ export function normalizeHandle(h: string): string {
 export class Team {
   /** The team as defined in the skills repo; null when the skills are not installed. */
   skills: TeamSkills | null = null;
+  private specCache: { key: string; list: Specialist[]; byHandle: Map<string, Specialist> } | null = null;
+  private harnessCache: { key: string; list: Harness[]; byName: Map<string, Harness> } | null = null;
+  private poolCache: { key: string; pool: string[] } | null = null;
 
   constructor(private readonly db: Database) {}
 
@@ -699,18 +674,25 @@ export class Team {
   }
 
   standardPool(): string[] {
+    const key = dbGeneration(this.db);
+    if (this.poolCache?.key === key) return this.poolCache.pool.slice();
+    let pool: string[] = [];
     const raw = this.str("level:standard:pool");
     if (raw) {
       try {
         const parsed = JSON.parse(raw);
         if (Array.isArray(parsed)) {
           const valid = parsed.filter((x): x is string => typeof x === "string" && Boolean(this.harness(x)));
-          if (valid.length) return [...new Set(valid)];
+          if (valid.length) pool = [...new Set(valid)];
         }
       } catch {}
     }
-    const single = this.levelHarness("standard");
-    return single && this.harness(single) ? [single] : [];
+    if (!pool.length) {
+      const single = this.levelHarness("standard");
+      pool = single && this.harness(single) ? [single] : [];
+    }
+    this.poolCache = { key, pool };
+    return pool.slice();
   }
 
   setStandardPool(names: string[], automatic = false): string[] {
@@ -817,20 +799,11 @@ export class Team {
           `INSERT INTO specialists (handle, name, mission, instructions, provider_id, model, review_mode, max_parallel, memory, enabled, created_at, updated_at)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', 1, ?, ?)`,
         )
-        .run(s.handle, s.name, s.mission, s.instructions, s.providerId, s.model, s.reviewMode, s.maxParallel, now, now);
+        .run(s.handle, s.name, s.mission, "", null, null, s.reviewMode, s.maxParallel, now, now);
     }
   }
 
-  private toSpec(r: SpecRow): Specialist {
-    // Jobs holding a slot: running and not parked on a watcher.
-    const running = (
-      this.db
-        .prepare(
-          `SELECT COUNT(*) n FROM tasks t WHERE t.assignee = ? AND t.status = 'running' AND t.kind = 'task'
-           AND NOT EXISTS (SELECT 1 FROM watches w WHERE w.task_id = t.id AND w.phase = 'watching')`,
-        )
-        .get(r.handle) as { n: number }
-    ).n;
+  private toSpec(r: SpecRow, running: number): Specialist {
     return {
       handle: r.handle,
       name: r.name,
@@ -852,14 +825,32 @@ export class Team {
     };
   }
 
+  private loadSpecs() {
+    const key = dbGeneration(this.db);
+    if (this.specCache?.key === key) return this.specCache;
+    // Jobs holding a slot: running and not parked on a watcher.
+    const counts = new Map<string, number>();
+    for (const row of this.db
+      .prepare(
+        `SELECT t.assignee, COUNT(*) n FROM tasks t WHERE t.status = 'running' AND t.kind = 'task' AND t.assignee IS NOT NULL
+         AND NOT EXISTS (SELECT 1 FROM watches w WHERE w.task_id = t.id AND w.phase = 'watching') GROUP BY t.assignee`,
+      )
+      .all() as { assignee: string; n: number }[]) counts.set(row.assignee, row.n);
+    const list = (this.db.prepare(`SELECT * FROM specialists ORDER BY handle`).all() as SpecRow[]).map((r) =>
+      this.toSpec(r, counts.get(r.handle) ?? 0),
+    );
+    const byHandle = new Map(list.map((s) => [s.handle, s]));
+    this.specCache = { key, list, byHandle };
+    return this.specCache;
+  }
+
   list(): Specialist[] {
-    return (this.db.prepare(`SELECT * FROM specialists ORDER BY handle`).all() as SpecRow[]).map((r) => this.toSpec(r));
+    return this.loadSpecs().list.slice();
   }
 
   get(handle: string | null | undefined): Specialist | null {
     if (!handle) return null;
-    const r = this.db.prepare(`SELECT * FROM specialists WHERE handle = ?`).get(normalizeHandle(handle)) as SpecRow | undefined;
-    return r ? this.toSpec(r) : null;
+    return this.loadSpecs().byHandle.get(normalizeHandle(handle)) ?? null;
   }
 
   require(handle: string): Specialist {
@@ -950,6 +941,9 @@ export class Team {
     const rows = this.db
       .prepare(`SELECT id, action FROM approvals WHERE task_id = ? AND status = 'pending'`)
       .all(taskId) as { id: number; action: string }[];
+    // Reopening the job must not revive what the user granted before it closed.
+    this.db.prepare(`INSERT OR IGNORE INTO approval_ends (approval_id, ended_at)
+      SELECT id, ? FROM approvals WHERE task_id = ? AND status = 'granted'`).run(Date.now(), taskId);
     if (!rows.length) return [];
     this.db
       .prepare(`UPDATE approvals SET status = 'withdrawn', decided_by = 'system', decision_note = ?, decided_at = ? WHERE task_id = ? AND status = 'pending'`)
@@ -993,8 +987,10 @@ export class Team {
 
   // ---------------------------------------------------------- harnesses
 
-  harnesses(available: Set<string> | null): Harness[] {
-    return (
+  private loadHarnesses() {
+    const key = dbGeneration(this.db);
+    if (this.harnessCache?.key === key) return this.harnessCache;
+    const list = (
       this.db.prepare(`SELECT * FROM harnesses ORDER BY name`).all() as {
         name: string;
         provider_id: string;
@@ -1008,13 +1004,21 @@ export class Team {
       model: h.model,
       reasoningLevel: h.reasoning_level,
       note: h.note,
-      available: available === null ? true : available.has(h.provider_id),
+      available: true,
     }));
+    const byName = new Map(list.map((h) => [h.name, h]));
+    this.harnessCache = { key, list, byName };
+    return this.harnessCache;
+  }
+
+  harnesses(available: Set<string> | null): Harness[] {
+    const { list } = this.loadHarnesses();
+    return available === null ? list.slice() : list.map((h) => ({ ...h, available: available.has(h.providerId) }));
   }
 
   harness(name: string | null | undefined): Harness | null {
     if (!name) return null;
-    return this.harnesses(null).find((h) => h.name === name) ?? null;
+    return this.loadHarnesses().byName.get(name) ?? null;
   }
 
   /** Find an existing profile with the exact provider, model and reasoning level. */
@@ -1215,21 +1219,6 @@ export class Team {
     return `${h.name} · ${h.providerId}${h.model ? ` · ${h.model}` : ""}${h.reasoningLevel ? ` · ${h.reasoningLevel}` : ""}`;
   }
 
-  remove(handle: string): void {
-    const h = normalizeHandle(handle);
-    this.db.prepare(`DELETE FROM specialists WHERE handle = ?`).run(h);
-  }
-
-  /** Append a durable lesson; oldest lines drop first past the cap. */
-  remember(handle: string, fact: string): Specialist {
-    const s = this.require(handle);
-    const stamp = new Date().toLocaleDateString("en-CA", { timeZone: TZ });
-    let memory = `${s.memory.trim()}\n- ${stamp}: ${clip(fact.replace(/\s+/g, " "), 500)}`.trim();
-    while (memory.length > MEMORY_MAX) memory = memory.split("\n").slice(1).join("\n");
-    this.setMemory(s.handle, memory);
-    return this.require(s.handle);
-  }
-
   setMemory(handle: string, memory: string): void {
     this.db.prepare(`UPDATE specialists SET memory = ?, updated_at = ? WHERE handle = ?`).run(clip(memory, MEMORY_MAX), Date.now(), normalizeHandle(handle));
   }
@@ -1416,12 +1405,28 @@ export class Team {
     ).map((r) => this.toApproval(r));
   }
 
+  /** Whether a grant may still be used: its job is open, it was not ended or replaced, and its standing window still runs. */
+  liveGrant(id: number, now = Date.now()): boolean {
+    return !!this.db.prepare(`SELECT 1 FROM approvals a LEFT JOIN tasks t ON t.id = a.task_id
+      LEFT JOIN approval_reply_evidence e ON e.approval_id = a.id AND e.action = a.action AND e.decision = 'granted'
+      LEFT JOIN approvals root ON root.id = e.standing_from
+      WHERE a.id = ? AND a.status = 'granted' AND (a.task_id IS NULL OR t.status NOT IN ('done', 'cancelled'))
+        AND a.id NOT IN (SELECT approval_id FROM approval_ends)
+        AND (e.approval_id IS NOT NULL OR a.decided_by IN ('user', 'user (dashboard)'))
+        AND (e.standing_from IS NULL OR (e.reviewed_by IS NOT NULL AND root.status = 'granted'
+          AND CASE WHEN e.standing_until IS NULL THEN root.id = a.id ELSE e.standing_until > ? END))`).get(id, now);
+  }
+
   decideApproval(id: number, status: "granted" | "denied" | "withdrawn", by: string, note: string | null): Approval {
     const a = this.approval(id);
     // A grant can be revoked (withdrawn) later; anything else decides once.
     const revoking = status === "withdrawn" && a.status === "granted";
     if (a.status !== "pending" && !revoking) throw new Error(`A-${id} is already ${a.status}.`);
     this.db.prepare(`UPDATE approvals SET status = ?, decided_by = ?, decision_note = ?, decided_at = ? WHERE id = ?`).run(status, by, note, Date.now(), id);
+    if (status === "granted") {
+      this.db.prepare("INSERT OR IGNORE INTO approval_authority_records (approval_id, recorded_at) VALUES (?, ?)").run(id, Date.now());
+      if (!this.liveGrant(id)) throw new Error("That reply is already bound to a different decision.");
+    }
     return this.approval(id);
   }
 

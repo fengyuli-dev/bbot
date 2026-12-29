@@ -1,11 +1,11 @@
 import { fixtureId } from "./fixture-id.mjs";
-import { withReview } from "./review-fixture.mjs";
+import { bootTeam } from "./team-fixture.mjs";
 import assert from "node:assert/strict";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { createFakePluginHost, makeThreadResponse } from "./fake-host.mjs";
+import { makeThreadResponse } from "./fake-host.mjs";
 
 process.env.BB_TEAM_IDLE_RECHECK_MS = "20";
 process.env.BB_TEAM_RECONCILE_DELAY_MS = "30";
@@ -38,109 +38,56 @@ async function setupHarness(t, { eventsByThread = new Map(), queuedByThread = ne
   const root = await mkdtemp(join(tmpdir(), "bb-team-stop-fixes-"));
   const skills = join(root, ".bbot", "roles");
   await writeSkills(skills);
-  const threads = new Map();
-  const sent = [];
+  t.after(() => rm(root, { recursive: true, force: true }));
   let n = 0;
-
-  let host = createFakePluginHost({
-    pluginId: "bbot",
+  const b = await bootTeam(t, plugin, {
+    root,
     agentSkillIds: ["agent-team-commands"],
-    sdk: {
-      projects: { list: async () => [{ id: "proj_test", name: "Workspace", sources: [{ path: root, isDefault: true }] }] },
-      providers: { list: async () => [] },
-      threads: {
-        get: async ({ threadId }) => {
-          const thread = threads.get(threadId);
-          if (!thread) throw Object.assign(new Error("missing"), { status: 404 });
-          return thread;
-        },
-        spawn: async (payload) => {
-          const thread = makeThreadResponse({
-            id: `thr_${++n}`,
-            status: "idle",
-            title: payload.title,
-            providerId: payload.providerId ?? "claude-code",
-          });
-          threads.set(thread.id, thread);
-          return thread;
-        },
-        send: async (payload) => {
-          sent.push(payload);
-        },
-        update: async () => {},
-        stop: async () => {},
-        archive: async () => {},
-        events: {
-          list: async ({ threadId, types }) => {
-            const list = eventsByThread.get(threadId) ?? [];
-            return types ? list.filter((e) => types.includes(e.type)) : list;
-          },
-        },
-        queuedMessages: {
-          list: async ({ threadId }) => [...(queuedByThread.get(threadId) ?? [])],
-          delete: async ({ threadId, queuedMessageId }) => {
-            const list = queuedByThread.get(threadId);
-            if (!list) return;
-            queuedByThread.set(threadId, list.filter((q) => q.id !== queuedMessageId));
-          },
+    threadSdk: ({ threads }) => ({
+      spawn: async (payload) => {
+        const thread = makeThreadResponse({ id: `thr_${++n}`, status: "idle", title: payload.title, providerId: payload.providerId ?? "claude-code" });
+        threads.set(thread.id, thread);
+        return thread;
+      },
+      events: {
+        list: async ({ threadId, types }) => {
+          const list = eventsByThread.get(threadId) ?? [];
+          return types ? list.filter((e) => types.includes(e.type)) : list;
         },
       },
-    },
+      queuedMessages: {
+        list: async ({ threadId }) => [...(queuedByThread.get(threadId) ?? [])],
+        delete: async ({ threadId, queuedMessageId }) => {
+          const list = queuedByThread.get(threadId);
+          if (list) queuedByThread.set(threadId, list.filter((q) => q.id !== queuedMessageId));
+        },
+      },
+    }),
   });
-
-  t.after(async () => {
-    await host.harness.lifecycle.dispose();
-    await rm(root, { recursive: true, force: true });
-  });
-
-  await plugin(host.bb);
-  const db = host.bb.storage.database();
-  for (const [key, id] of [["chiefThreadId", "thr_chief"], ["relayThreadId", "thr_relay"]]) {
-    threads.set(id, makeThreadResponse({ id, status: "idle" }));
-    db.prepare("INSERT INTO strings (key, value) VALUES (?, ?)").run(key, id);
-  }
-  host = await host.harness.lifecycle.reload(plugin);
-  const live = () => host.bb.storage.database();
-  live().prepare("UPDATE meta SET value = 0 WHERE key = 'chiefStale'").run();
+  const { threads, sent, cli, ok, rpc } = b;
+  const live = () => b.live;
   live().prepare(`INSERT INTO goals (id, title, text, criteria, created_at, updated_at)
     VALUES (9, 'Qualify the candidate', 'Qualify the candidate', 'Pass the gate', 1, 1)`).run();
-
-  const cli = (argv, threadId) => withReview(host, argv, { threadId, projectId: "proj_test" });
-  const ok = async (argv, threadId) => {
-    const r = await cli(argv, threadId);
-    assert.equal(r.exitCode, 0, r.stderr);
-    return r.stdout;
-  };
   await ok(["goal", "lead", fixtureId("O", 9)]);
   await ok(["ask", fixtureId("O", 9), "Open the lead"], "thr_chief");
   const lead = live().prepare("SELECT t.thread_id FROM goals g JOIN tasks t ON t.id = g.plan_task_id WHERE g.id = 9").get().thread_id;
 
   return {
-    root,
-    skills,
-    threads,
-    sent,
-    get host() { return host; },
-    async reload() {
-      host = await host.harness.lifecycle.reload(plugin);
-      return host;
-    },
-    live,
-    lead,
-    cli,
-    ok,
-    rpc: (method, input) => host.harness.behavior.callRpc(method, input),
+    root, skills, threads, sent,
+    get host() { return b.host; },
+    async reload() { await b.reload(); return b.host; },
+    live, lead, cli, ok, rpc,
     row: (taskId) => live().prepare("SELECT status, thread_id, reviewer_thread_id, silent_stops, waiting_for, attention FROM tasks WHERE id = ?").get(taskId),
     async emitIdle(threadId, lastAssistantText = "Standing by.") {
       const thread = { ...threads.get(threadId), status: "idle" };
       threads.set(threadId, thread);
-      const { errors } = await host.harness.behavior.emitThreadEvent("thread.idle", { thread, lastAssistantText });
+      const { errors } = await b.host.harness.behavior.emitThreadEvent("thread.idle", { thread, lastAssistantText });
       assert.deepEqual(errors, []);
     },
     async emitActive(threadId) {
       const thread = { ...threads.get(threadId), status: "active" };
       threads.set(threadId, thread);
-      const { errors } = await host.harness.behavior.emitThreadEvent("thread.active", { thread });
+      const { errors } = await b.host.harness.behavior.emitThreadEvent("thread.active", { thread });
       assert.deepEqual(errors, []);
     },
   };
@@ -479,6 +426,73 @@ test("(f) worker asks to @critic and @writer expecting a reply prevent false sil
   assert.equal(h.row("pre-apply-job").waiting_for, "@writer", "--wait explicitly parks waiting_for");
 });
 
+test("(f2) worker ask to O-n or @member pauses only for a question, confirmation request, or --wait (ignoring '?' in URLs)", async (t) => {
+  const h = await setupHarness(t);
+  h.live().prepare("UPDATE specialists SET max_parallel = 4 WHERE handle = 'bench'").run();
+  await h.ok(["add", "Verify image tag", "--name", "verify-tag-job", "--to", "bench", "--level", "standard",
+    "--for-user", "Verify the image tag and report.", "--start"], h.lead);
+  const worker = h.row("verify-tag-job").thread_id;
+  const opsDesk = h.live().prepare("SELECT desk_thread_id FROM specialists WHERE handle = 'ops'").get().desk_thread_id;
+
+  const sentBefore = () => h.sent.length;
+
+  // 1. Plain result to O-n and @ops: delivered one-way, job NOT parked.
+  for (const target of [fixtureId("O", 9), "@ops"]) {
+    const n = sentBefore();
+    const out = await h.ok(["ask", target, "Image digest sha256:abc verified on staging."], worker);
+    assert.equal(h.row("verify-tag-job").waiting_for, null, `plain result to ${target} must not park worker`);
+    assert.doesNotMatch(out, /paused until/i, `plain result to ${target} does not say paused`);
+    assert.ok(h.sent.length > n, `plain result to ${target} is delivered`);
+  }
+
+  // 2. '?' inside a URL (e.g. ?ref_type=heads) is NOT a question -> delivered one-way, NOT parked.
+  for (const target of [fixtureId("O", 9), "@ops"]) {
+    const n = sentBefore();
+    await h.ok(["ask", target, "Config committed at https://gitlab.example/team/repo/-/blob/main/conf.yaml?ref_type=heads"], worker);
+    assert.equal(h.row("verify-tag-job").waiting_for, null, `URL query string to ${target} must not park worker`);
+    assert.ok(h.sent.length > n, `URL message to ${target} is delivered`);
+  }
+  // And for chief, a URL with '?' is also not treated as a question (rejected by the ask-chief guard).
+  const chiefUrl = await h.cli(["ask", "chief", "Config committed at https://gitlab.example/team/repo/-/blob/main/conf.yaml?ref_type=heads"], worker);
+  assert.notEqual(chiefUrl.exitCode, 0, "URL query string is not treated as a question for ask chief");
+
+  // 3. Requests without '?' ("Please confirm...", "Need a decision...", "Please advise...", "Please clarify...", "I need input...") DO park waiting_for.
+  for (const [target, replier, expectedWaiter] of [
+    [fixtureId("O", 9), h.lead, `${fixtureId("O", 9)}'s lead`],
+    ["@ops", opsDesk, "@ops"],
+  ]) {
+    for (const msg of [
+      "Please confirm the image tag before I push.",
+      "Need a decision: tag v2.1 or v2.2.",
+      "Please advise which cluster to use.",
+      "Please clarify the image tag.",
+      "I need input on the image tag.",
+    ]) {
+      await h.ok(["ask", target, msg], worker);
+      assert.equal(h.row("verify-tag-job").waiting_for, expectedWaiter, `"${msg}" to ${target} parks worker`);
+      await h.ok(["reply", "verify-tag-job", "Go with v2.1."], replier);
+      assert.equal(h.row("verify-tag-job").waiting_for, null);
+    }
+  }
+
+  // 4. Real question with '?' DOES park waiting_for.
+  await h.ok(["ask", "@ops", "Which cluster should I target?"], worker);
+  assert.equal(h.row("verify-tag-job").waiting_for, "@ops", "real question to @ops parks worker");
+  await h.ok(["reply", "verify-tag-job", "Use cluster-a."], opsDesk);
+  assert.equal(h.row("verify-tag-job").waiting_for, null);
+
+  await h.ok(["ask", fixtureId("O", 9), "Should I publish the tag now?"], worker);
+  assert.equal(h.row("verify-tag-job").waiting_for, `${fixtureId("O", 9)}'s lead`, "real question to lead parks worker");
+  await h.ok(["reply", "verify-tag-job", "Yes."], h.lead);
+  assert.equal(h.row("verify-tag-job").waiting_for, null);
+
+  // 5. Explicit --wait on a plain statement DOES park waiting_for.
+  await h.ok(["ask", fixtureId("O", 9), "--wait", "Staging check is green; waiting on your go-ahead."], worker);
+  assert.equal(h.row("verify-tag-job").waiting_for, `${fixtureId("O", 9)}'s lead`, "--wait to lead parks worker");
+  await h.ok(["reply", "verify-tag-job", "Proceed."], h.lead);
+  assert.equal(h.row("verify-tag-job").waiting_for, null);
+});
+
 // (g) Draft MR watches confirm the current head pipeline; non-draft MRs still wait for merge
 test("(g) draft MR watches survive replacement pipelines and finish on confirmed current-head results", () => {
   const draft = ({ id, status, head = "source-head-a", pipelineSha = head, source = "merge_request_event", mergeStatus = "draft_status" }) => ({
@@ -554,4 +568,98 @@ test("(g) draft MR watches survive replacement pipelines and finish on confirmed
   const merged = evaluateMr({ title: "Ready sample change", draft: false, state: "merged", detailed_merge_status: "mergeable", head_pipeline: { status: "success" } });
   assert.equal(merged.terminal, true);
   assert.equal(merged.outcome, "success");
+});
+
+test("long active turns are chased only after an hour without events, and unreadable activity is retried", async (t) => {
+  const events = new Map();
+  const h = await setupHarness(t, { eventsByThread: events });
+  await h.ok(
+    [
+      "add",
+      "Draw chart",
+      "--name",
+      "draw-chart",
+      "--to",
+      "bench",
+      "--level",
+      "standard",
+      "--for-user",
+      "Draw the chart.",
+      "--start",
+    ],
+    h.lead,
+  );
+  const worker = h.row("draw-chart").thread_id;
+  const minute = 60_000;
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  await h.emitActive(worker);
+  const live = h.threads.get(worker);
+  let next;
+  const reads = [];
+  const get = events.get.bind(events);
+  events.get = (id) => {
+    if (id !== worker) return get(id);
+    reads.push(id);
+    return next();
+  };
+  const notices = () => h.sent.map(sentText).filter((s) => s.includes("has been running with no thread activity"));
+  const event = (age) => [{ type: "item/completed", threadId: worker, seq: 7, createdAt: now - age * minute }];
+
+  // Drive the actual dispatcher's initial pass to its minute sleep.
+  const timeout = globalThis.setTimeout;
+  let finish;
+  t.mock.method(globalThis, "setTimeout", (fn, ms, ...args) => {
+    if (ms === minute) finish();
+    return timeout(fn, ms, ...args);
+  });
+  async function pass() {
+    const ready = new Promise((resolve) => {
+      finish = resolve;
+    });
+    const service = h.host.harness.behavior.runService("dispatcher");
+    try {
+      await Promise.race([ready, service.done]);
+      await new Promise((resolve) => setImmediate(resolve));
+    } finally {
+      service.controller.abort();
+      await service.done;
+    }
+  }
+  live.updatedAt = now - 60 * minute;
+  next = () => event(1);
+  await pass();
+  assert.equal(reads.length, 0, "no event read until the old test is met");
+  live.updatedAt = now - 90 * minute;
+  await pass();
+  assert.equal(reads.length, 1);
+  assert.deepEqual(notices(), []);
+  next = () => {
+    throw new Error("temporary read failure");
+  };
+  await pass();
+  next = () => [];
+  await pass();
+  assert.equal(reads.length, 3);
+  assert.deepEqual(notices(), []);
+  const old = event(65);
+  next = () => old;
+  await pass();
+  assert.equal(notices().length, 1);
+  assert.match(notices()[0], /no thread activity for 65 min; it may be stuck\./);
+  now += 60 * minute - 1;
+  await pass();
+  assert.equal(notices().length, 1);
+  assert.equal(reads.length, 4);
+  now++;
+  await pass();
+  assert.equal(notices().length, 2);
+  assert.match(notices()[1], /no thread activity for 125 min; it may be stuck\./);
+  now += 60 * minute;
+  next = () => {
+    h.live().prepare("UPDATE tasks SET thread_id = 'replacement' WHERE id='draw-chart'").run();
+    return old;
+  };
+  await pass();
+  assert.equal(notices().length, 2, "a replaced worker cannot raise an alert");
 });

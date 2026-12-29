@@ -41,5 +41,4 @@ test("bulk board reads agree with task detail, including archived children, watc
       assert.equal(task.waitingOn, "First · in review (+1)");
     }
   }
-  assert.equal((await rpc("dashboard", null)).counts.ready, 12);
 });

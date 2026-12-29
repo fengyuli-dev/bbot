@@ -40,18 +40,6 @@ export function rowTimestamp(row: QuietTimelineRow): number | null {
   return Math.max(created, completed);
 }
 
-export interface LeadBriefAnchor {
-  userRowId: string | null;
-  turnId: string | null;
-  isTeamTurn: boolean;
-}
-
-export interface QuietRowsResult {
-  hiddenRowIds: string[];
-  briefedUserRowIds: string[];
-  briefedRowIds: string[];
-}
-
 export type QuietLabels = string | readonly string[];
 
 const labelList = (labels: QuietLabels): string[] =>
@@ -65,7 +53,7 @@ export function isTeamUpdateUserRow(row: QuietTimelineRow, labels: QuietLabels):
   return labelList(labels).some((target) => trimmed === target || trimmed.endsWith(`\n${target}`));
 }
 
-export function currentLeadTurnAnchor(rows: readonly QuietTimelineRow[], labels: QuietLabels): LeadBriefAnchor {
+export function currentLeadTurnAnchor(rows: readonly QuietTimelineRow[]): { userRowId: string | null; turnId: string | null } {
   let userIdx = -1;
   for (let i = rows.length - 1; i >= 0; i--) {
     const r = rows[i];
@@ -74,24 +62,16 @@ export function currentLeadTurnAnchor(rows: readonly QuietTimelineRow[], labels:
       break;
     }
   }
-  if (userIdx < 0) {
-    const lastTurn = [...rows].reverse().find((r) => r.turnId)?.turnId ?? null;
-    return { userRowId: null, turnId: lastTurn, isTeamTurn: false };
-  }
-  const userRow = rows[userIdx]!;
-  let turnId = userRow.turnId ?? null;
-  for (let i = rows.length - 1; i >= userIdx; i--) {
+  const userRow = userIdx >= 0 ? rows[userIdx] : undefined;
+  let turnId = userRow?.turnId ?? null;
+  for (let i = rows.length - 1; i >= Math.max(userIdx, 0); i--) {
     const tid = rows[i]?.turnId;
     if (tid) {
       turnId = tid;
       break;
     }
   }
-  return {
-    userRowId: userRow.id,
-    turnId,
-    isTeamTurn: isTeamUpdateUserRow(userRow, labels),
-  };
+  return { userRowId: userRow?.id ?? null, turnId };
 }
 
 export function classifyLeadTimeline(
@@ -99,10 +79,8 @@ export function classifyLeadTimeline(
   briefedUserRowIds: ReadonlySet<string>,
   briefedTurnIds: ReadonlySet<string>,
   labels: QuietLabels,
-): QuietRowsResult {
+): { hiddenRowIds: string[] } {
   const hiddenRowIds: string[] = [];
-  const matchedBriefedUserRowIds: string[] = [];
-  const briefedRowIds: string[] = [];
 
   // Turns that also hold a message the user wrote stay visible.
   const userTurnIds = new Set<string>();
@@ -113,8 +91,6 @@ export function classifyLeadTimeline(
 
   let inTeamTurn = false;
   let turnBriefed = false;
-  let currentUserRowId: string | null = null;
-  let recordedUserRow = false;
 
   for (const row of rows) {
     if (row.kind === "conversation" && row.role === "user") {
@@ -122,18 +98,10 @@ export function classifyLeadTimeline(
         hiddenRowIds.push(row.id);
         if (row.turnId && userTurnIds.has(row.turnId)) continue;
         inTeamTurn = true;
-        currentUserRowId = row.id;
         turnBriefed = briefedUserRowIds.has(row.id) || (row.turnId != null && briefedTurnIds.has(row.turnId));
-        recordedUserRow = false;
-        if (turnBriefed) {
-          matchedBriefedUserRowIds.push(row.id);
-          recordedUserRow = true;
-        }
       } else {
         inTeamTurn = false;
         turnBriefed = false;
-        currentUserRowId = null;
-        recordedUserRow = false;
       }
       continue;
     }
@@ -144,30 +112,13 @@ export function classifyLeadTimeline(
       continue;
     }
 
-    if (!turnBriefed && row.turnId != null && briefedTurnIds.has(row.turnId)) {
-      turnBriefed = true;
-      if (currentUserRowId && !recordedUserRow) {
-        matchedBriefedUserRowIds.push(currentUserRowId);
-        recordedUserRow = true;
-      }
-    }
+    if (!turnBriefed && row.turnId != null && briefedTurnIds.has(row.turnId)) turnBriefed = true;
 
-    if (row.kind === "conversation" && row.role === "assistant") {
-      if (turnBriefed) {
-        briefedRowIds.push(row.id);
-      } else {
-        hiddenRowIds.push(row.id);
-      }
-    } else {
-      hiddenRowIds.push(row.id);
-    }
+    if (row.kind === "conversation" && row.role === "assistant" && turnBriefed) continue;
+    hiddenRowIds.push(row.id);
   }
 
-  return {
-    hiddenRowIds,
-    briefedUserRowIds: matchedBriefedUserRowIds,
-    briefedRowIds,
-  };
+  return { hiddenRowIds };
 }
 
 /**

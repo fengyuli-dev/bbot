@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { taskLanes } from "../src/ui/task-lanes.ts";
 
-test("open goals stay current after their tasks are done, ordered only by agent tasks (ignoring legacy mapNodes)", () => {
+test("open goals stay current after their tasks are done, ordered only by agent tasks", () => {
   const board = {
     goals: [
       { id: 1, status: "open", updatedAt: 10 },
@@ -22,10 +22,6 @@ test("open goals stay current after their tasks are done, ordered only by agent 
       { id: "unfinished", kind: "task", goalId: 5, status: "ready", updatedAt: 50 },
       { id: "queued", kind: "task", goalId: 6, status: "ready", updatedAt: 5 },
       { id: "one-off", kind: "task", goalId: null, status: "done", updatedAt: 25 },
-    ],
-    mapNodes: [
-      { id: 1, goalId: 1, kind: "milestone", status: "open", label: "Verify the result", updatedAt: 11 },
-      { id: 2, goalId: 3, kind: "milestone", status: "done", label: "Collect evidence", updatedAt: 30 },
     ],
   };
 

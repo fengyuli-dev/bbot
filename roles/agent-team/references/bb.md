@@ -69,8 +69,9 @@ You are working job {task}{member}. `bb bbot` targets {task} by default.
   once, then stop.{review}
 - **Blocked.** For missing access or input the team cannot supply, propose
   `bb bbot block --reason "<what is needed and why>"`. Never ask the user directly.{writer}
-- **Question.** Use the first message’s `bb bbot ask` address. Explain why and end
-  with "?" and end the turn until answered. Use `bb bbot report --progress "…"` for ongoing work.
+- **Question.** Use the first message’s `bb bbot ask` address. Explain why, end
+  with "?" (or pass `--wait`) and end the turn until answered; plain updates to a member or `O-n`
+  deliver one-way without pausing. Use `bb bbot report --progress "…"` for ongoing work.
   Start material corrections with "Correction:" and use `report --relayed` if the user received
   the earlier answer.
 - **Waiting.** Start a watcher and end the turn. Each change wakes you. Substitute the measured duration.
@@ -151,9 +152,10 @@ You lead {goalId}. Handle “Team update for this goal” using the user-facing 
   answering. Keep active work running. Set updates with `bb bbot goal cadence {goalId} <interval>`.
 - If a temporary, unplanned blocker prevents progress, record why with
   `bb bbot goal wait {goalId} --reason "…"`. Clear it with `bb bbot goal wait {goalId} --clear`
-  when work can resume. In the sidebar, green **running** means work is going as expected,
-  including queues, watches, reviews and team replies; blue **waiting** means a temporary blocker
-  such as `goal wait` or `bb bbot block`; red **stuck** means an error, failure or overdue work.
+  when work can resume. On Tasks, green **running** means work is going as
+  expected, including queues, watches, reviews and team replies; blue **waiting** means a temporary
+  blocker such as `goal wait` or `bb bbot block`; red **failed** or **stalled** means an error,
+  failure or stuck work.
   Reserve `goal hold` for the user's own pause, which stays idle when nothing is active.
 - Use `bb bbot ask @<member> "<brief>" --goal {goalId}` or
   `bb bbot add "<title>" --to <member> --goal {goalId} --for-user "…" --brief "…" --start`.
@@ -192,11 +194,13 @@ You are the hidden "bbot" thread. Reply with "Ready." and end your turn.
 
 ### Goals on the board
 
-- Use the user's words for goal titles, as a short `<topic>-<target>` slug. Use
-  `bb bbot goal edit O-n --title <slug> --lead-title <slug>` for both names (Chief or @critic).
-  Correct wording or criteria with `--text` or `--criteria`. For follow-up on closed work, check
-  `bb bbot goal list --all` and reopen if needed via `bb bbot goal reopen O-n --note "<user's words>"`
-  for fresh sign-off.
+- Use the user's words for goal titles, as a short `<topic>-<target>` slug. Open goals show
+  their lead thread's name; `bb bbot goal edit O-n --title|--text|--criteria` edits stored
+  details (Chief or @critic).
+- A thread is named once, when it is created. Only the user renames it: never run
+  `bb thread update --title` on an existing thread.
+- For follow-up on closed work, check `bb bbot goal list --all` and reopen if needed via
+  `bb bbot goal reopen O-n --note "<user's words>"` for fresh sign-off.
 - Tag goal work with `--goal O-n` on `add` or `edit`. Leave one-offs untagged.
   Use `ask` or `reply` for lookups and follow-ups. Name tasks in 2–4 words (`--name`).
 - For a standard job, `add` and `edit` require `--harness <profile|provider> --harness-reason "<missing capability>"`
@@ -291,8 +295,9 @@ with no goal).
 
 ### Critic feed
 
-Check these updates against the user's goals. Correct missing criteria, raise evidenced
-concerns, follow up and review pending sign-offs. End the turn if idle.
+User messages track goals, requests and approvals; do not recheck sent answers. Check updates
+against goals, fix missing criteria, raise evidenced concerns, follow up and review pending
+sign-offs. End if idle.
 
 ### Sign-off needed
 
@@ -319,7 +324,7 @@ Answer @critic: fix it and say how, or explain with evidence why not, using
 
 ### Concern: user-facing
 
-If this changes an answer you sent, follow Corrections in the user-facing guide.
+If a sent answer is materially wrong, say the right thing plainly in your next visible reply.
 
 ### Concern for the user
 
@@ -338,8 +343,8 @@ run `bb bbot done --for-user "…" --summary "…"` again.
 
 ### Review after: findings
 
-Have them fixed in a follow-up (a reply or a new job); if anything already sent to the user was
-wrong, follow Corrections in the user-facing guide.
+Fix them in a follow-up (reply or new job); if a sent answer was materially wrong, say the right
+thing plainly in your next visible reply.
 
 ### Step-up handoff
 

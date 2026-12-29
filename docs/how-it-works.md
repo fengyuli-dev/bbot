@@ -10,17 +10,12 @@ Team messages stay hidden in the Chief and lead chats unless a reply is meant fo
 
 ## Reviews
 
-<img src="images/review-loop.png" width="560" alt="A new reviewer checks each round of work. After a third rejection, the requester decides unless a new worker can still take over.">
+<img src="images/review-loop.png" width="560" alt="A new reviewer checks each round of work. After a second rejection, the owner decides (no automatic third round).">
 
 The Chief or lead can review a small job after it closes (`--review after`) or skip the review
 (`--review none`).
 
-After the second rejection, the job's tier decides who continues:
-
-- **Light** jobs restart with a new worker on the standard tier.
-- **Standard** jobs restart once, on a profile that hasn't tried the job. If you assigned a profile, the
-  new worker uses that one. If no profile is left, the same worker continues.
-- **Hard** jobs keep their worker.
+After two rejections, the job's owner decides whether to fix, narrow or drop it (no automatic third round).
 
 For example, the reviewer found two problems in BBot's first goal instructions. The prompt
 didn't say when the job was done, and the goal name didn't match the one on Tasks.

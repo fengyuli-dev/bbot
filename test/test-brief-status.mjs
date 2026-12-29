@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
+import { bootTeam } from "./team-fixture.mjs";
 import { test } from "node:test";
-import { createFakePluginHost } from "./fake-host.mjs";
 import plugin from "../dist/server.js";
 
 const at = (minute) => Date.parse("2026-12-15T09:00:00-08:00") + minute * 60_000;
@@ -19,23 +19,24 @@ async function fixture(t) {
     thr_lead: [prompt(9), reply(9, "Old"), prompt(14), reply(14, "Passed\non Tuesday"),
       prompt(16, "this goal"), reply(16, "Briefed"), prompt(17, "this goal"), reply(17, "Internal only")],
   };
-  let host = createFakePluginHost({
-    pluginId: "bbot",
-    sdk: { projects: { list: async () => [{ id: "proj_test", name: "Workspace", sources: [] }] }, threads: { timeline: async ({ threadId, beforeAnchorId, signal }) => {
-      reads.push({ threadId, beforeAnchorId, signal });
-      const all = rows[threadId];
-      if (!all) throw new Error("missing");
-      if (all === "slow") return new Promise(() => {});
-      // Newest page starts inside a hidden turn.
-      return beforeAnchorId ? { rows: all.slice(0, -2) }
-        : { rows: all.slice(-2), timelinePage: { olderCursor: { anchorId: "older", anchorSeq: 5 } } };
-    } } },
+  const b = await bootTeam(t, plugin, {
+    pointers: false,
+    review: false,
+    resetChief: false,
+    beforeReload: ({ db }) => db.prepare("INSERT INTO strings (key, value) VALUES ('chiefThreadId', 'thr_chief')").run(),
+    threadSdk: () => ({
+      timeline: async ({ threadId, beforeAnchorId, signal }) => {
+        reads.push({ threadId, beforeAnchorId, signal });
+        const all = rows[threadId];
+        if (!all) throw new Error("missing");
+        if (all === "slow") return new Promise(() => {});
+        // Newest page starts inside a hidden turn.
+        return beforeAnchorId ? { rows: all.slice(0, -2) }
+          : { rows: all.slice(-2), timelinePage: { olderCursor: { anchorId: "older", anchorSeq: 5 } } };
+      },
+    }),
   });
-  t.after(async () => host.harness.lifecycle.dispose());
-  await plugin(host.bb);
-  host.bb.storage.database().prepare("INSERT INTO strings (key, value) VALUES ('chiefThreadId', 'thr_chief')").run();
-  host = await host.harness.lifecycle.reload(plugin);
-  const db = host.bb.storage.database();
+  const db = b.live;
   const add = (id, status, minute, note = "", kind = "task") => {
     db.prepare(`INSERT INTO tasks (id, seq, kind, title, status, priority, review_mode, position, created_at, updated_at, attention)
       VALUES (?, 1, ?, ?, ?, 'normal', 'none', 0, ?, ?, ?)`).run(id, kind, id, status, at(0), at(30), note);
@@ -47,12 +48,8 @@ async function fixture(t) {
   db.prepare(`INSERT INTO goals (text, lead_title, plan_task_id, created_at, updated_at)
     VALUES ('Measure', 'test-lead', 'plan', 1, 1)`).run();
   db.prepare(`INSERT INTO lead_brief_turns (thread_id, turn_id, created_at) VALUES ('thr_lead','t16',?)`).run(at(15));
-  const run = (args, threadId = "thr_chief") => host.harness.behavior.runCli(["brief", ...args], { threadId, projectId: "proj_test" });
-  const ok = async (...args) => {
-    const r = await run(...args);
-    assert.equal(r.exitCode, 0, r.stderr);
-    return r.stdout;
-  };
+  const run = (args, threadId = "thr_chief") => b.cli(["brief", ...args], threadId);
+  const ok = (args, threadId = "thr_chief") => b.ok(["brief", ...args], threadId);
   return { rows, db, add, run, ok, reads };
 }
 
@@ -127,4 +124,31 @@ test("a stalled lead cannot hold up the Chief's reply", { timeout: 2000 }, async
   assert.match(out, /timeline incomplete/);
   assert.match(out, /Done ready/);
   assert.match(out, /shown to the user/);
+});
+
+test("dependency gate holds --depends jobs until prerequisite is done, and brief --task waits for Done", async (t) => {
+  const { live, spawned, cli, ok, desk } = await bootTeam(t, plugin, { emptyTimeline: true });
+  desk("bench", "thr_desk_bench");
+  await ok(["add", "First job", "--name", "dep-first", "--to", "bench", "--for-user", "First step."], "thr_chief");
+  const depOut = await ok(
+    ["add", "Second job", "--name", "dep-second", "--to", "bench", "--depends", "dep-first", "--for-user", "Second step.", "--start"],
+    "thr_chief",
+  );
+  assert.match(depOut, /waiting on dep-first/i);
+  assert.equal(live.prepare("SELECT status FROM tasks WHERE id = 'dep-second'").get().status, "ready");
+  assert.equal(spawned.length, 0);
+  const directStart = await cli(["start", "dep-second"], "thr_chief");
+  assert.notEqual(directStart.exitCode, 0);
+  assert.match(directStart.stderr, /waits for dep-first/i);
+  assert.equal(live.prepare("SELECT status FROM tasks WHERE id = 'dep-second'").get().status, "ready");
+  assert.equal(spawned.length, 0);
+
+  live.prepare("UPDATE tasks SET status = 'running', started_at = ? WHERE id = 'dep-first'").run(Date.now());
+  const badBrief = await cli(["brief", "--task", "dep-first"], "thr_chief");
+  assert.notEqual(badBrief.exitCode, 0);
+  assert.match(badBrief.stderr, /wait until it is Done and reviewed/i);
+  live.prepare("UPDATE tasks SET status = 'done', review_mode = 'none', finished_at = ? WHERE id = 'dep-first'").run(Date.now());
+  await ok(["brief", "--task", "dep-first"], "thr_chief");
+  await ok(["start", "dep-second"], "thr_chief");
+  assert.equal(live.prepare("SELECT status FROM tasks WHERE id = 'dep-second'").get().status, "running");
 });

@@ -52,26 +52,7 @@ export function plainWithGoals(
   return withoutIds(out);
 }
 
-/** Turn a list of dependency task ids into readable titles (never raw ids). */
-export function dependencySummary(
-  ids: readonly string[],
-  allTasks?: readonly { id: string; title: string }[],
-  prefix = "Waiting on",
-): string {
-  if (!ids.length) return "";
-  if (allTasks?.length) {
-    const names = ids
-      .map((id) => withoutIds(allTasks.find((t) => t.id === id)?.title ?? ""))
-      .filter((t): t is string => Boolean(t));
-    if (names.length === ids.length) {
-      if (names.length <= 2) return `${prefix} ${names.join(" and ")}`;
-      return `${prefix} ${names[0]} and ${names.length - 1} more`;
-    }
-  }
-  return `${prefix} ${ids.length} earlier ${ids.length === 1 ? "task" : "tasks"}`;
-}
-
-/** Readable role label for a thread Info section or activity actor. */
+/** Readable role label for an activity actor. */
 export function roleLabel(role: string, goals?: readonly { id: number; title?: string | null; leadTitle?: string | null }[]): string {
   const head = role.split(":")[0]?.trim() ?? role.trim();
   const goalMatch = head.match(/^coordinator of o-(\d+)$/i) ?? head.match(/^O-(\d+)$/);
@@ -93,21 +74,6 @@ export function withoutGpuHours(text: string): string {
   // Hide accounting that could not be removed cleanly, or would leave only punctuation.
   if (GPU_HOURS.test(foldForDisplay(plain)) ||
       (!/[\p{L}\p{N}]/u.test(plain) && GPU_HOURS.test(foldForDisplay(text)))) return TEAM_DETAILS;
-  return plain;
-}
-
-/** One Activity entry as the user may read it: no internal numbers, approval notes or GPU-hour accounting. */
-export function feedText(kind: string, text: string): string {
-  if (kind === "approval") {
-    const state = /^A-\d+\s+(requested|withdrawn|revoked|granted|denied)\b/i.exec(text)?.[1]?.toLowerCase();
-    if (state === "requested") return "Approval request prepared";
-    if (state) return `Approval ${state}`;
-  }
-  const plain = withoutGpuHours(withoutIds(text));
-  if (kind === "rule") return plain === TEAM_DETAILS ? "Recorded a rule from the user" : `Recorded a rule from the user: ${plain}`;
-  // Concerns and goals lose their leading number; name what they are instead.
-  if (kind === "concern") return `Concern ${plain}`;
-  if (kind === "goal") return `Goal${/^[a-z]/.test(plain) ? " " : ": "}${plain}`;
   return plain;
 }
 

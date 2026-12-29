@@ -7,3 +7,5 @@ export interface SiteDashboardTab {
 }
 
 export const SITE_DASHBOARD_TABS: readonly SiteDashboardTab[] = [];
+
+export function preloadSiteTabs(_rpc: unknown) {}

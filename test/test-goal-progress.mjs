@@ -1,10 +1,11 @@
 import { fixtureId } from "./fixture-id.mjs";
+import { bootTeam } from "./team-fixture.mjs";
 import assert from "node:assert/strict";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { createFakePluginHost, makeThreadResponse } from "./fake-host.mjs";
+import { makeThreadResponse } from "./fake-host.mjs";
 import plugin from "../dist/server.js";
 import { progressDue } from "../src/progress.ts";
 
@@ -27,53 +28,41 @@ async function fixture(t) {
   const refs = join(root, ".bbot/roles/agent-team/references");
   await mkdir(refs, { recursive: true });
   await writeFile(join(refs, "bb.md"), "### Progress due\n\nProgress is due for {goals}. Run bb bbot brief.\n");
-  const sent = [], threads = new Map(), rows = [], prompts = [];
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const rows = [], prompts = [];
   let now = pt("09:00");
   t.mock.method(Date, "now", () => now);
   let fail = false;
-  let host = createFakePluginHost({
-    pluginId: "bbot",
-    sdk: {
-      projects: { list: async () => [{ id: "proj_test", name: "Workspace", sources: [{ path: root, isDefault: true }] }] },
-      providers: { list: async () => [] },
-      threads: {
-        get: async ({ threadId }) => threads.get(threadId),
-        spawn: async ({ title }) => {
-          const thread = makeThreadResponse({ id: `thr_${threads.size}`, status: "idle", title });
-          threads.set(thread.id, thread);
-          return thread;
-        },
-        update: async () => {},
-        send: async (message) => {
-          if (fail) throw new Error("send failed");
-          sent.push(message);
-        },
-        timeline: async ({ beforeAnchorId }) => {
-          // Split the latest turn across pages.
-          if (rows.length > 1 && !beforeAnchorId) return {
-            rows: rows.slice(-1), timelinePage: { olderCursor: { anchorId: "older", anchorSeq: 1 } },
-          };
-          return { rows: beforeAnchorId ? rows.slice(0, -1) : rows, timelinePage: { olderCursor: null } };
-        },
-        events: { list: async () => [] },
-        promptHistory: async () => prompts,
+  const b = await bootTeam(t, plugin, {
+    root,
+    pointers: false,
+    autoReload: false,
+    review: false,
+    threadSdk: ({ threads, sent }) => ({
+      get: async ({ threadId }) => threads.get(threadId),
+      spawn: async ({ title }) => {
+        const thread = makeThreadResponse({ id: `thr_${threads.size}`, status: "idle", title });
+        threads.set(thread.id, thread);
+        return thread;
       },
-    },
+      send: async (message) => {
+        if (fail) throw Object.assign(new Error("send failed"), { status: 409 });
+        sent.push(message);
+      },
+      timeline: async ({ beforeAnchorId }) => {
+        // Split the latest turn across pages.
+        if (rows.length > 1 && !beforeAnchorId) return {
+          rows: rows.slice(-1), timelinePage: { olderCursor: { anchorId: "older", anchorSeq: 1 } },
+        };
+        return { rows: beforeAnchorId ? rows.slice(0, -1) : rows, timelinePage: { olderCursor: null } };
+      },
+      promptHistory: async () => prompts,
+    }),
   });
-  t.after(async () => {
-    await host.harness.lifecycle.dispose();
-    await rm(root, { recursive: true, force: true });
-  });
-  await plugin(host.bb);
-  const db = () => host.bb.storage.database();
+  const { threads, sent, cli: run, ok } = b;
+  const db = () => b.live;
   threads.set("thr_relay", makeThreadResponse({ id: "thr_relay", status: "idle" }));
   db().prepare("INSERT INTO strings (key, value) VALUES ('relayThreadId', 'thr_relay')").run();
-  const run = (args, threadId) => host.harness.behavior.runCli(args, { threadId, projectId: "proj_test" });
-  const ok = async (args, threadId) => {
-    const result = await run(args, threadId);
-    assert.equal(result.exitCode, 0, result.stderr);
-    return result.stdout;
-  };
   let seq = 1000;
   const job = (goalId, status = "running") => {
     seq++;
@@ -95,12 +84,12 @@ async function fixture(t) {
     reminders: () => sent.filter((m) => m.input.some((b) => b.text.includes("Progress is due"))),
     state: (patch) => threads.set(lead, { ...threads.get(lead), ...patch }),
     fail: (value) => { fail = value; },
-    reload: async () => { host = await host.harness.lifecycle.reload(plugin); },
+    reload: b.reload,
     status: async () => JSON.parse(await ok(["status", "--json"])).goals,
-    idle: () => host.harness.behavior.emitThreadEvent("thread.idle", { thread: threads.get(lead), lastAssistantText: "reply" }),
+    idle: () => b.host.harness.behavior.emitThreadEvent("thread.idle", { thread: threads.get(lead), lastAssistantText: "reply" }),
     tick: async (time) => {
       now = pt(time);
-      const service = host.harness.behavior.runService("goal-progress");
+      const service = b.host.harness.behavior.runService("goal-progress");
       await new Promise((resolve) => setImmediate(resolve));
       service.controller.abort();
       await service.done;

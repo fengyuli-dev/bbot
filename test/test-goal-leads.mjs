@@ -1,100 +1,60 @@
 import { fixtureId } from "./fixture-id.mjs";
-import { withReview } from "./review-fixture.mjs";
+import { bootTeam } from "./team-fixture.mjs";
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import {
-  createFakePluginHost,
-  makeMessageDispatchHookContext,
-  makeThreadResponse,
-} from "./fake-host.mjs";
+import { makeMessageDispatchHookContext, makeThreadResponse } from "./fake-host.mjs";
 process.env.BB_TEAM_IDLE_RECHECK_MS = "20";
 const { default: plugin } = await import("../dist/server.js");
-import { approvalQuestionText, feedText } from "../src/ui/plain.ts";
+import { approvalQuestionText, activityLabel, withoutGpuHours } from "../src/ui/plain.ts";
 
 test("goal leads are persistent, own linked jobs, and take their goal's team traffic hidden from the user", async (t) => {
-  const threads = new Map();
-  const spawned = [];
-  const sent = [];
   const deletedRows = [];
   const archivedThreads = [];
   const unarchivedThreads = [];
   const approvalMessages = new Map();
   const approvalEvents = [];
-  let host = createFakePluginHost({
-    pluginId: "bbot",
-    sdk: {
-      projects: { list: async () => [{ id: "proj_test", name: "Workspace", sources: [] }] },
-      providers: { list: async () => [] },
-      threads: {
-        get: async ({ threadId }) => {
-          const thread = threads.get(threadId);
-          if (!thread) throw Object.assign(new Error("missing"), { status: 404 });
-          return thread;
-        },
-        spawn: async (payload) => {
-          const thread = makeThreadResponse({ id: `thr_${spawned.length + 1}`, status: "idle", title: payload.title });
-          spawned.push({ thread, ...payload });
-          threads.set(thread.id, thread);
-          return thread;
-        },
-        send: async (message) => { sent.push(message); },
-        update: async ({ threadId, title, visibility }) => {
-          if (title) threads.get(threadId).title = title;
-          if (visibility) threads.get(threadId).visibility = visibility;
-        },
-        message: async ({ threadId, seq }) => {
-          const message = approvalMessages.get(`${threadId}:${seq}`);
-          assert.ok(message, `Unknown message ${threadId}:${seq}`);
-          return message;
-        },
-        timeline: async () => ({ rows: [], timelinePage: { olderCursor: null } }),
-        events: {
-          list: async ({ threadId, afterSeq, types }) => {
-            const events = approvalEvents.filter((e) => e.threadId === threadId);
-            if (!types) return events.slice(-1);
-            if (types[0] === "item/completed") return events.filter((e) => e.type === "item/completed").reverse();
-            if (afterSeq) return events.filter((e) => e.type === "client/turn/requested" && e.seq > Number(afterSeq));
-            return [
+  const b = await bootTeam(t, plugin, {
+    emptyTimeline: true,
+    resetChief: false,
+    threadSdk: ({ threads }) => ({
+      update: async ({ threadId, title, visibility }) => {
+        if (title) threads.get(threadId).title = title;
+        if (visibility) threads.get(threadId).visibility = visibility;
+      },
+      message: async ({ threadId, seq }) => {
+        const message = approvalMessages.get(`${threadId}:${seq}`);
+        assert.ok(message, `Unknown message ${threadId}:${seq}`);
+        return message;
+      },
+      events: {
+        list: async ({ threadId, afterSeq, types }) => {
+          const events = approvalEvents.filter((e) => e.threadId === threadId);
+          if (!types) return events.slice(-1);
+          if (types[0] === "item/completed") return events.filter((e) => e.type === "item/completed").reverse();
+          if (afterSeq) return events.filter((e) => e.type === "client/turn/requested" && e.seq > Number(afterSeq));
+          return [
             { type: "client/turn/requested", data: { requestId: "request_user", initiator: "user", senderThreadId: null } },
             { type: "client/turn/requested", data: { requestId: "request_agent", initiator: "agent", senderThreadId: "thr_candidate" } },
             { type: "client/turn/requested", data: { requestId: "request_retry", initiator: "system", retryOfRequestId: "request_user" } },
-            ];
-          },
-        },
-        stop: async () => { assert.fail("Migration must never stop a thread"); },
-        archive: async ({ threadId }) => {
-          archivedThreads.push(threadId);
-          const th = threads.get(threadId);
-          if (th) threads.set(threadId, { ...th, archivedAt: Date.now() });
-        },
-        unarchive: async ({ threadId }) => {
-          unarchivedThreads.push(threadId);
-          const th = threads.get(threadId);
-          if (th) threads.set(threadId, { ...th, archivedAt: null });
-        },
-        queuedMessages: {
-          delete: async (row) => { deletedRows.push(row); },
+          ];
         },
       },
-    },
+      stop: async () => { assert.fail("Migration must never stop a thread"); },
+      archive: async ({ threadId }) => {
+        archivedThreads.push(threadId);
+        const th = threads.get(threadId);
+        if (th) threads.set(threadId, { ...th, archivedAt: Date.now() });
+      },
+      unarchive: async ({ threadId }) => {
+        unarchivedThreads.push(threadId);
+        const th = threads.get(threadId);
+        if (th) threads.set(threadId, { ...th, archivedAt: null });
+      },
+      queuedMessages: { delete: async (row) => { deletedRows.push(row); } },
+    }),
   });
-  t.after(async () => host.harness.lifecycle.dispose());
-  await plugin(host.bb);
-  const cli = (argv, threadId) => withReview(host, argv, { threadId, projectId: "proj_test" });
-  const ok = async (argv, threadId) => {
-    const result = await cli(argv, threadId);
-    assert.equal(result.exitCode, 0, result.stderr);
-    return result.stdout;
-  };
-
-  // Set the same persisted pointers a running installation already has.
-  const db = host.bb.storage.database();
-  for (const [key, id] of [["chiefThreadId", "thr_chief"], ["relayThreadId", "thr_relay"]]) {
-    threads.set(id, makeThreadResponse({ id, status: "idle" }));
-    db.prepare("INSERT INTO strings (key, value) VALUES (?, ?)").run(key, id);
-  }
-  host = await host.harness.lifecycle.reload(plugin);
-  let live = host.bb.storage.database();
+  let { host, live } = b;
+  const { threads, spawned, sent, cli, ok } = b;
   // The Chief stays on its thread (no harness move during this test).
   live.prepare("UPDATE meta SET value = 0 WHERE key = 'chiefStale'").run();
 
@@ -111,14 +71,13 @@ test("goal leads are persistent, own linked jobs, and take their goal's team tra
   assert.equal(initialLead.title, "qualify-candidate");
   assert.equal(initialLead.pinned, false);
   await ok(["goal", "edit", fixtureId("O", 9), "--lead-title", "svc-v2-launch"]);
-  assert.equal(threads.get(lead).title, "svc-v2-launch");
+  assert.equal(threads.get(lead).title, "qualify-candidate", "goal edit never renames the lead's thread");
   // Slugs in the user's style keep dots inside words (app-v2.1); malformed slugs are refused.
   await ok(["goal", "edit", fixtureId("O", 9), "--lead-title", "app-v2.1"]);
-  assert.equal(threads.get(lead).title, "app-v2.1");
+  assert.equal(live.prepare("SELECT lead_title FROM goals WHERE id = 9").get().lead_title, "app-v2.1");
   for (const bad of ["app.-v2", ".app-v2", "app..1-v2", "single", "App-v2.1"])
     assert.notEqual((await cli(["goal", "edit", fixtureId("O", 9), "--lead-title", bad])).exitCode, 0, bad);
   await ok(["goal", "edit", fixtureId("O", 9), "--lead-title", "svc-v2-launch"]);
-  assert.equal(threads.get(lead).title, "svc-v2-launch");
   assert.notEqual((await cli(["rename", fixtureId("O", 9), "new-plan"], lead)).exitCode, 0);
   await assert.rejects(host.harness.behavior.callRpc("task_delete", { id: fixtureId("o", 9) }), /Manage this goal/);
   assert.equal((await ok(["goal", "lead", fixtureId("O", 9)])).trim(), `@thread:${lead}`);
@@ -239,8 +198,14 @@ test("goal leads are persistent, own linked jobs, and take their goal's team tra
     ["approval", verb, id, "--reply", String(seq), "--note", `user: ${answer}`];
   const verify = (id, seq, decision) =>
     ["approval", "verify-reply", id, "--reply", String(seq), "--decision", decision];
-  const dashboard = async () => (await host.harness.behavior.callRpc("dashboard", null)).approvals;
-  const shown = async () => (await dashboard()).map((a) => `A-${a.id}`);
+  const clock = Date.now;
+  let elapsed = 0;
+  t.mock.method(Date, "now", () => clock() + elapsed);
+  const approvals = async () => {
+    elapsed += 2100; // Read the next picture after the two-second cache expires.
+    return (await host.harness.behavior.callRpc("attention", null)).asks.filter((a) => a.kind === "approval");
+  };
+  const shown = async () => (await approvals()).map((a) => `A-${a.key.slice(1)}`);
   const idle = (text, threadId = lead) =>
     host.harness.behavior.emitThreadEvent("thread.idle", { thread: threads.get(threadId), lastAssistantText: text });
   const said = (seq, text, threadId = lead) => {
@@ -272,7 +237,7 @@ test("goal leads are persistent, own linked jobs, and take their goal's team tra
   const { items } = await host.harness.behavior.callRpc("feed", { limit: 100 });
   const prepared = items.find((item) => item.kind === "approval" && item.text.startsWith(`${cabinet} requested:`));
   assert.ok(prepared);
-  assert.equal(feedText(prepared.kind, prepared.text), "Approval request prepared");
+  assert.equal(activityLabel(prepared.kind, prepared.text), null);
   const question = "Can we switch the staging service to build 2.1 after the checks pass?";
   const question2 = "Can we update a different service?";
   const oldQuestion = said(210, question);
@@ -413,11 +378,11 @@ test("goal leads are persistent, own linked jobs, and take their goal's team tra
   await ok(verify(revised, 421, "granted"), "thr_critic");
   assert.match(await ok(approve("grant", revised, 421, "Yes."), lead), /granted/i);
 
-  // The dashboard must keep the displayed wording and its original conversation together.
+  // Tasks must keep the displayed wording and its original conversation together.
   const action = "switch the canary service";
   const projected = await requestFor(action);
   const projectedId = Number(projected.slice(2));
-  const projectedApproval = async () => (await dashboard()).find(({ id }) => id === projectedId);
+  const projectedApproval = async () => (await approvals()).find(({ key }) => key === `a${projectedId}`);
   const originalText = "May we switch the canary after the smoke test passes?";
   await ok(["approval", "ask", projected, "--question", originalText], lead);
   assert.equal(await projectedApproval(), undefined);
@@ -433,9 +398,7 @@ test("goal leads are persistent, own linked jobs, and take their goal's team tra
   const displayedApproval = async () => {
     const a = await projectedApproval();
     assert.ok(a);
-    assert.equal(a.action, action);
-    assert.equal(a.details, "Example scope");
-    return a.question;
+    return { text: a.text, threadId: a.threadId };
   };
   assert.deepEqual(await displayedApproval(), { text: originalText, threadId: lead });
 
@@ -459,19 +422,18 @@ test("goal leads are persistent, own linked jobs, and take their goal's team tra
     await ok(["approval", "ask", projected, "--question", text], newLead);
     variant = said(seq, text, newLead);
     await idle(text, newLead);
-    assert.deepEqual(await displayedApproval(), { text, threadId: newLead });
+    assert.deepEqual(await displayedApproval(), { text: "A decision is waiting for you", threadId: newLead });
     assert.equal(approvalQuestionText(text), null, text);
   }
   for (const separator of ["_", "\u2011", "\u00a0"]) {
     const amount = `9 GPU${separator}hours`;
-    assert.equal(feedText("task", `Scheduled a test, using ${amount}.`), "Scheduled a test.");
-    assert.doesNotMatch(feedText("rule", `Budget ${amount}.`), /9|GPU/);
+    assert.equal(withoutGpuHours(`Scheduled a test, using ${amount}.`), "Scheduled a test.");
   }
-  assert.equal(feedText("task", "GPU_hours: 9"), "Details recorded for the team");
-  assert.equal(feedText("task", "GPU_hours_total: 9"), "Details recorded for the team");
-  assert.equal(feedText("task", "9 GPU-hours."), "Details recorded for the team");
-  assert.doesNotMatch(feedText("task", "We spent 7 GPU_hours_total."), /7|GPU|_total/);
-  assert.equal(feedText("task", "The test finished in 2 hours."), "The test finished in 2 hours.");
+  assert.equal(withoutGpuHours("GPU_hours: 9"), "Details recorded for the team");
+  assert.equal(withoutGpuHours("GPU_hours_total: 9"), "Details recorded for the team");
+  assert.equal(withoutGpuHours("9 GPU-hours."), "Details recorded for the team");
+  assert.doesNotMatch(withoutGpuHours("We spent 7 GPU_hours_total."), /7|GPU|_total/);
+  assert.equal(withoutGpuHours("The test finished in 2 hours."), "The test finished in 2 hours.");
   userEvent(answered(491, variant, "Yes, go ahead."));
   assert.equal(await projectedApproval(), undefined);
   assert.equal(live.prepare("SELECT status FROM approvals WHERE id = ?").get(projectedId).status, "pending");
@@ -672,19 +634,19 @@ test("goal leads are persistent, own linked jobs, and take their goal's team tra
   assert.match(live.prepare(`SELECT brief FROM tasks WHERE id = '${fixtureId("o", 10)}'`).get().brief, /Preserve the last line\.$/);
   await ok(["goal", "edit", fixtureId("O", 10), "--title", "Updated production board title"]);
   threads.delete(prodLead.thread.id);
-  host = await host.harness.lifecycle.reload(plugin);
-  live = host.bb.storage.database();
+  await b.reload();
+  ({ host, live } = b);
   const reopened = (await ok(["goal", "lead", fixtureId("O", 10)])).trim().replace("@thread:", "");
   assert.notEqual(reopened, prodLead.thread.id);
   const reopenedLead = spawned.find((entry) => entry.thread.id === reopened);
   assert.equal(reopenedLead.title, "production-goal");
   assert.equal(reopenedLead.pinned, false);
   assert.equal((await ok(["goal", "lead", fixtureId("O", 9)])).trim(), `@thread:${lead}`);
-  assert.equal(threads.get(lead).title, "svc-v2-launch");
+  assert.equal(threads.get(lead).title, "qualify-candidate");
   // No office opens for any goal, after a reload and a rename.
   assert.equal(live.prepare("SELECT COUNT(*) n FROM goals WHERE office_thread_id IS NOT NULL").get().n, 0);
   await ok(["goal", "edit", fixtureId("O", 10), "--lead-title", "prod-goal-lead"]);
-  assert.equal(threads.get(reopened).title, "prod-goal-lead");
+  assert.equal(threads.get(reopened).title, "production-goal");
   for (const [level, allowedProviders] of [
     ["easy", ["acp-opencode"]],
     ["normal", ["codex", "claude-code"]],
@@ -773,159 +735,66 @@ test("goal leads are persistent, own linked jobs, and take their goal's team tra
   assert.equal(unarchivedThreads.includes(lead), false, "closed goal lead stays archived when user archives it");
 });
 
-test("migrateLeadNames runs once without overwriting user-edited titles, and goal edit --title syncs equal lead names", async (t) => {
-  const threads = new Map();
-  let seq = 0;
-  let host = createFakePluginHost({
-    pluginId: "bbot",
-    sdk: {
-      projects: { list: async () => [{ id: "proj_test", name: "Workspace", sources: [] }] },
-      providers: { list: async () => [] },
-      threads: {
-        get: async ({ threadId }) => {
-          const thread = threads.get(threadId);
-          if (!thread) throw Object.assign(new Error("missing"), { status: 404 });
-          return thread;
-        },
-        spawn: async (payload) => {
-          const thread = makeThreadResponse({ id: `thr_t_${++seq}`, status: "idle", title: payload.title });
-          threads.set(thread.id, thread);
-          return thread;
-        },
-        send: async () => {},
-        update: async ({ threadId, title, visibility }) => {
-          if (title) threads.get(threadId).title = title;
-          if (visibility) threads.get(threadId).visibility = visibility;
-        },
-        timeline: async () => ({ rows: [], timelinePage: { olderCursor: null } }),
-        events: { list: async () => [] },
-        archive: async ({ threadId }) => {
-          const th = threads.get(threadId);
-          if (th) threads.set(threadId, { ...th, archivedAt: Date.now() });
-        },
-      },
-    },
+test("goal edit changes board names only and never a thread title", async (t) => {
+  const titleUpdates = [];
+  const b = await bootTeam(t, plugin, {
+    emptyTimeline: true,
+    threadSdk: () => ({ update: async (u) => { if ("title" in u) titleUpdates.push(u); } }),
   });
-  t.after(async () => host.harness.lifecycle.dispose());
-  await plugin(host.bb);
-  const cli = (argv, threadId) => withReview(host, argv, { threadId, projectId: "proj_test" });
-  const ok = async (argv, threadId) => {
-    const result = await cli(argv, threadId);
-    assert.equal(result.exitCode, 0, result.stderr);
-    return result.stdout;
-  };
-
-  const db = host.bb.storage.database();
-  for (const [key, id] of [["chiefThreadId", "thr_chief"], ["relayThreadId", "thr_relay"]]) {
-    threads.set(id, makeThreadResponse({ id, status: "idle" }));
-    db.prepare("INSERT INTO strings (key, value) VALUES (?, ?)").run(key, id);
+  const added = await b.ok(["goal", "add", "Ship Service v2 to staging", "--title", "app-v2.1", "--criteria", "Done"]);
+  const thread = added.match(/@thread:(\S+)/)[1];
+  const id = Number(added.match(/O-(\d+)/)[1]);
+  const names = () => ({ ...b.live.prepare("SELECT title, lead_title FROM goals WHERE id = ?").get(id) });
+  assert.equal(b.threads.get(thread).title, "app-v2.1", "a new lead is named when it opens");
+  for (const [args, title, lead_title] of [
+    // The board's lead name follows the goal title only while both are the same slug.
+    [["--title", "svc-v2.1"], "svc-v2.1", "svc-v2.1"],
+    [["--lead-title", "svc-v2.1-lead"], "svc-v2.1", "svc-v2.1-lead"],
+    [["--title", "Plain board title"], "Plain board title", "svc-v2.1-lead"],
+  ]) {
+    await b.ok(["goal", "edit", `O-${id}`, ...args]);
+    assert.deepEqual(names(), { title, lead_title });
   }
-  // Match a live installation where earlier one-time migrations already completed.
-  for (const flag of ["shortTitles", "namesMigrated"]) {
-    db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES (?, 1)").run(flag);
-  }
-  // Goal 1: user edited lead thread to match board title (svc-v2.1) while stored lead_title is outdated.
-  threads.set("thr_o1", makeThreadResponse({ id: "thr_o1", status: "idle", title: "svc-v2.1" }));
-  db.prepare(`INSERT INTO tasks (id, seq, kind, project_id, title, brief, status, priority, labels, review_mode, thread_id, position, created_at, updated_at, goal_id)
-    VALUES ('${fixtureId("o", 1)}', 1, 'goal', 'proj_test', 'svc-v2.1', '', 'running', 'normal', '[]', 'agent', 'thr_o1', 1, 1, 1, 1)`).run();
-  db.prepare(`INSERT INTO goals (id, title, text, criteria, lead_title, plan_task_id, created_at, updated_at)
-    VALUES (1, 'svc-v2.1', 'Qualify and roll out Service v2', 'Done', 'svc-v2-launch', '${fixtureId("o", 1)}', 1, 1)`).run();
+  assert.equal((await b.ok(["goal", "lead", `O-${id}`])).trim(), `@thread:${thread}`, "the lead is still found");
+  assert.deepEqual(titleUpdates, []);
+});
 
-  // Goal 2: user edited lead thread to an arbitrary custom title.
-  threads.set("thr_o2", makeThreadResponse({ id: "thr_o2", status: "idle", title: "My custom Search thread" }));
-  db.prepare(`INSERT INTO tasks (id, seq, kind, project_id, title, brief, status, priority, labels, review_mode, thread_id, position, created_at, updated_at, goal_id)
-    VALUES ('${fixtureId("o", 2)}', 2, 'goal', 'proj_test', 'search-v1', '', 'running', 'normal', '[]', 'agent', 'thr_o2', 2, 1, 1, 2)`).run();
-  db.prepare(`INSERT INTO goals (id, title, text, criteria, lead_title, plan_task_id, created_at, updated_at)
-    VALUES (2, 'search-v1', 'Optimize Search v1', 'Done', 'search-v1', '${fixtureId("o", 2)}', 1, 1)`).run();
+test("a job rename keeps thread titles, and replacement threads keep a user's title", async (t) => {
+  const updates = [];
+  const b = await bootTeam(t, plugin, {
+    emptyTimeline: true,
+    threadSdk: () => ({
+      update: async (u) => { updates.push(u); },
+      updatePluginMetadata: async (u) => { updates.push(u); },
+    }),
+  });
+  const { threads, spawned, ok } = b;
+  await ok(["add", "Check the index", "--name", "check-index", "--for-user", "Check the index."]);
+  b.run("check-index", "thr_job");
+  threads.set("thr_review", makeThreadResponse({ id: "thr_review", status: "idle", title: "review · check-index" }));
+  b.live.prepare("UPDATE tasks SET reviewer_thread_id = 'thr_review' WHERE id = 'check-index'").run();
+  await ok(["rename", "check-index", "verify-index"]);
+  assert.deepEqual(updates.map(({ threadId, set, title }) => [threadId, set?.taskId, title]),
+    [["thr_job", "verify-index", undefined], ["thr_review", "verify-index", undefined]]);
 
-  // Goal 3: a title that is not a known default is left alone.
-  threads.set("thr_o3", makeThreadResponse({ id: "thr_o3", status: "idle", title: "Old lead name" }));
-  db.prepare(`INSERT INTO tasks (id, seq, kind, project_id, title, brief, status, priority, labels, review_mode, thread_id, position, created_at, updated_at, goal_id)
-    VALUES ('${fixtureId("o", 3)}', 3, 'goal', 'proj_test', 'Launch service v2', '', 'running', 'normal', '[]', 'agent', 'thr_o3', 3, 1, 1, 3)`).run();
-  db.prepare(`INSERT INTO goals (id, title, text, criteria, lead_title, plan_task_id, created_at, updated_at)
-    VALUES (3, 'Launch service v2', 'Launch a new service version', 'Done', 'svc-v2-launch', '${fixtureId("o", 3)}', 1, 1)`).run();
+  // A user's own title may hold anything, even text the board refuses in names it picks.
+  const mine = (what) => `My ${what} (${fixtureId("O", 12)})`;
+  threads.get("thr_job").title = mine("job");
+  await ok(["relaunch", "verify-index"]);
+  assert.equal(spawned.at(-1).title, mine("job"));
 
-  // Goal 4: legacy goal.text default still gets migrated once.
-  threads.set("thr_o4", makeThreadResponse({ id: "thr_o4", status: "idle", title: "Long legacy goal wording" }));
-  db.prepare(`INSERT INTO tasks (id, seq, kind, project_id, title, brief, status, priority, labels, review_mode, thread_id, position, created_at, updated_at, goal_id)
-    VALUES ('${fixtureId("o", 4)}', 4, 'goal', 'proj_test', 'Legacy board title', '', 'running', 'normal', '[]', 'agent', 'thr_o4', 4, 1, 1, 4)`).run();
-  db.prepare(`INSERT INTO goals (id, title, text, criteria, lead_title, plan_task_id, created_at, updated_at)
-    VALUES (4, 'Legacy board title', 'Long legacy goal wording', 'Done', 'legacy-board-title', '${fixtureId("o", 4)}', 1, 1)`).run();
+  const added = await ok(["goal", "add", "Ship search", "--title", "search-v2.1", "--criteria", "Done"]);
+  const lead = added.match(/@thread:(\S+)/)[1];
+  Object.assign(threads.get(lead), { title: mine("goal"), archivedAt: Date.now() });
+  assert.notEqual((await ok(["goal", "lead", added.match(/O-\d+/)[0]])).trim(), `@thread:${lead}`);
+  assert.equal(spawned.at(-1).title, mine("goal"));
 
-  host = await host.harness.lifecycle.reload(plugin);
-  let live = host.bb.storage.database();
-  live.prepare("UPDATE meta SET value = 0 WHERE key = 'chiefStale'").run();
-
-  const runStartupPass = async () => {
-    const dispatcher = host.harness.behavior.runService("dispatcher");
-    for (let i = 0; i < 80; i++) {
-      await new Promise((resolve) => setTimeout(resolve, 100));
-      if (live.prepare("SELECT value FROM meta WHERE key = 'leadNamesMigrated'").get()?.value === 1 && i >= 52) break;
-    }
-    dispatcher.controller.abort();
-    await dispatcher.done;
-  };
-
-  await runStartupPass();
-  assert.equal(live.prepare("SELECT value FROM meta WHERE key = 'leadNamesMigrated'").get()?.value, 1);
-  assert.equal(threads.get("thr_o1").title, "svc-v2.1", "must not overwrite title matching goal.title");
-  assert.equal(threads.get("thr_o2").title, "My custom Search thread", "must not overwrite custom user title");
-  assert.equal(threads.get("thr_o3").title, "Old lead name", "unknown titles are never renamed");
-  assert.equal(threads.get("thr_o4").title, "legacy-board-title", "legacy goal.text migrates once");
-
-  // One-time flag: even if the user later edits a thread to a legacy string, reload never overwrites it.
-  threads.get("thr_o3").title = "Old lead name";
-  threads.get("thr_o4").title = "Long legacy goal wording";
-  host = await host.harness.lifecycle.reload(plugin);
-  live = host.bb.storage.database();
-  await runStartupPass();
-  assert.equal(threads.get("thr_o3").title, "Old lead name", "second startup does not rerun migrateLeadNames");
-  assert.equal(threads.get("thr_o4").title, "Long legacy goal wording", "second startup does not rerun migrateLeadNames");
-
-  // goal edit --title keeps lead_title (and unmodified lead thread) in sync when title and lead_title were equal.
-  await ok(["goal", "add", "Ship Service v2 to staging", "--title", "app-v2.1", "--criteria", "Done"]);
-  const g5 = live.prepare("SELECT id, title, lead_title, plan_task_id FROM goals WHERE title = 'app-v2.1'").get();
-  const g5Thread = live.prepare("SELECT thread_id FROM tasks WHERE id = ?").get(g5.plan_task_id).thread_id;
-  assert.equal(g5.lead_title, "app-v2.1");
-  assert.equal(threads.get(g5Thread).title, "app-v2.1");
-
-  await ok(["goal", "edit", `O-${g5.id}`, "--title", "svc-v2.1"]);
-  assert.deepEqual(
-    { ...live.prepare("SELECT title, lead_title FROM goals WHERE id = ?").get(g5.id) },
-    { title: "svc-v2.1", lead_title: "svc-v2.1" },
-  );
-  assert.equal(threads.get(g5Thread).title, "svc-v2.1");
-
-  // If the user renamed the live thread, goal edit --title updates DB lead_title without overwriting the user's thread title.
-  threads.get(g5Thread).title = "My custom app thread";
-  await ok(["goal", "edit", `O-${g5.id}`, "--title", "app-v2.1-prod"]);
-  assert.deepEqual(
-    { ...live.prepare("SELECT title, lead_title FROM goals WHERE id = ?").get(g5.id) },
-    { title: "app-v2.1-prod", lead_title: "app-v2.1-prod" },
-  );
-  assert.equal(threads.get(g5Thread).title, "My custom app thread", "goal edit --title must not overwrite a user-edited thread title");
-
-  // Explicit --lead-title diverges lead_title from title and renames the live thread.
-  await ok(["goal", "edit", `O-${g5.id}`, "--lead-title", "app-v2.1-lead"]);
-  assert.equal(live.prepare("SELECT lead_title FROM goals WHERE id = ?").get(g5.id).lead_title, "app-v2.1-lead");
-  assert.equal(threads.get(g5Thread).title, "app-v2.1-lead");
-
-  // Once title and lead_title differ, goal edit --title does not overwrite lead_title.
-  await ok(["goal", "edit", `O-${g5.id}`, "--title", "app-v2.1-next"]);
-  assert.deepEqual(
-    { ...live.prepare("SELECT title, lead_title FROM goals WHERE id = ?").get(g5.id) },
-    { title: "app-v2.1-next", lead_title: "app-v2.1-lead" },
-  );
-  assert.equal(threads.get(g5Thread).title, "app-v2.1-lead");
-
-  // A non-slug --title leaves lead_title unchanged even when they were equal.
-  await ok(["goal", "add", "Test non-slug edit", "--title", "app-v2.1-test", "--criteria", "Done"]);
-  const g6 = live.prepare("SELECT id, plan_task_id FROM goals WHERE title = 'app-v2.1-test'").get();
-  const g6Thread = live.prepare("SELECT thread_id FROM tasks WHERE id = ?").get(g6.plan_task_id).thread_id;
-  await ok(["goal", "edit", `O-${g6.id}`, "--title", "Plain board title"]);
-  assert.deepEqual(
-    { ...live.prepare("SELECT title, lead_title FROM goals WHERE id = ?").get(g6.id) },
-    { title: "Plain board title", lead_title: "app-v2.1-test" },
-  );
-  assert.equal(threads.get(g6Thread).title, "app-v2.1-test");
+  b.desk("ops", "thr_ops");
+  Object.assign(threads.get("thr_ops"), { title: mine("desk"), archivedAt: Date.now() });
+  const { threadId } = await b.rpc("desk_open", { handle: "ops" });
+  assert.equal(spawned.at(-1).title, mine("desk"));
+  // A thread that is gone has no title to keep.
+  threads.delete(threadId);
+  await b.rpc("desk_open", { handle: "ops" });
+  assert.equal(spawned.at(-1).title, "@ops");
 });

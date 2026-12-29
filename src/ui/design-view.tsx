@@ -8,23 +8,16 @@ import { useBbNavigate } from "@get-bb/plugin-sdk/app";
 import type { Design, DesignExample, DesignRoute, DesignStatus, FlowRole, FlowWindowHours, JobStage } from "../flow-schema";
 import { SettingsListMessage } from "@/components/ui/settings-section";
 import { cn } from "@/lib/utils";
-import { CONCEPT_A_VARS, PANEL_PATH, useBoardRpc, useLive } from "./common";
+import { CONCEPT_A_VARS, PANEL_PATH, useAttentionLive, useBoardRpc, useLive } from "./common";
 
 import { Icon } from "@/components/ui/icon";
-import { BoardHeader, Details, Metric, windows } from "./dashboard";
+import { BoardHeader, Details, fmtCount as count, Metric, windows } from "./dashboard";
 
 const STATUS: Record<DesignStatus, { dot: string; text: string; fill: string; word: string }> = {
   ok: { dot: "var(--ca-run)", text: "var(--ca-run-text)", fill: "var(--ca-run-fill)", word: "As designed" },
   warn: { dot: "var(--ca-you)", text: "var(--ca-you-text)", fill: "var(--ca-you-chip)", word: "Drifting" },
   bad: { dot: "var(--ca-stuck)", text: "var(--ca-stuck-text)", fill: "var(--ca-stuck-chip)", word: "Off design" },
   info: { dot: "var(--ca-slate)", text: "var(--muted-foreground)", fill: "var(--ca-well)", word: "Measured" },
-};
-
-const DV_VARS: Record<string, string> = {
-  ...CONCEPT_A_VARS,
-  "--ca-run-text": "light-dark(#047857, #34d399)",
-  "--ca-you-text": "light-dark(#b45309, #fbbf24)",
-  "--ca-stuck-text": "light-dark(#b91c1c, #f87171)",
 };
 
 export const STAGE_META: Record<JobStage, { label: string; short: string; color: string }> = {
@@ -50,7 +43,6 @@ function dur(ms: number | null): string {
   return `${days < 10 ? days.toFixed(1).replace(/\.0$/, "") : Math.round(days)} d`;
 }
 const lowerFirst = (t: string): string => (/^[A-Z](?:[a-z]|\s)/.test(t) ? t[0]!.toLowerCase() + t.slice(1) : t);
-const count = (n: number): string => (n >= 1000 ? `${(n / 1000).toFixed(n >= 10_000 ? 0 : 1)}k` : String(n));
 
 function Dot({ status, className }: { status: DesignStatus; className?: string }) {
   return <span aria-hidden className={cn("inline-block size-2 shrink-0 rounded-full", className)} style={{ backgroundColor: STATUS[status].dot }} />;
@@ -123,9 +115,11 @@ function stopsPerTen(stops: number, runs: number): number | null {
 
 export function DesignView() {
   const rpc = useBoardRpc();
+  const { names } = useAttentionLive();
   const [windowHours, setWindowHours] = useState<FlowWindowHours>(168);
   const [panel, setPanel] = useState<Panel | null>(null);
-  const { data, error } = useLive(() => rpc.call("flow_map", { windowHours }), [windowHours], {
+  const { data, error } = useLive(() => rpc.call("flow_map", { windowHours }), [windowHours, names], {
+    cacheKey: `flow_map:${windowHours}`,
     realtime: false,
   });
   if (error) return <SettingsListMessage tone="error">{error}</SettingsListMessage>;
@@ -154,7 +148,7 @@ export function DesignView() {
       status: jobs || stops.runs || stops.stops ? worst(check("stops"), check("start")) : "info", why: "Jobs start when free and report before stopping" },
     { title: "@critic", icon: "ClipboardCheck", sub: reviews.sentBack ? `${reviews.sentBack} needed fixes` : `${reviews.reviewedJobs} reviewed`,
       target: "reviews", status: reviews.reviewedJobs ? worst(check("first-pass"), check("three-rounds")) : "info",
-      why: "Aim for one review. The owner decides after three failed rounds." },
+      why: "Aim for one review. The owner decides after two rejected reviews." },
     { title: "Back to you", icon: "Inbox", sub: `${updates} updates`, target: "routes",
       status: updates || check("voice") === "bad" ? check("voice") : "info", why: "Only the Chief or a lead updates you" },
   ];
@@ -167,7 +161,7 @@ export function DesignView() {
       status: check("pause-check"), why: "@critic checks pauses within 15 minutes before a question reaches you" },
   ];
   return (
-    <div style={DV_VARS} data-design-view="" className="@container/dv flex flex-col gap-5 text-foreground">
+    <div style={CONCEPT_A_VARS} data-design-view="" className="@container/dv flex flex-col gap-5 text-foreground">
       <BoardHeader title="How does work move?" now={data.now} hours={hours} pending={hours !== windowHours} select={setWindowHours} />
       <section className="rounded-xl border border-border bg-card p-5 @[900px]/dv:p-7">
         <div className="flex flex-wrap items-center justify-between gap-3">
@@ -213,7 +207,7 @@ export function DesignView() {
       </div>
       {panel && (
         <Details title={panels[panel]} close={() => setPanel(null)}>
-          <div style={DV_VARS} className="@container/dv flex flex-col gap-3 text-foreground">
+          <div style={CONCEPT_A_VARS} className="@container/dv flex flex-col gap-3 text-foreground">
             <div className="flex flex-wrap gap-2">
               {(Object.keys(panels) as Panel[]).map((id) => (
                 <button key={id} type="button" aria-pressed={panel === id} onClick={() => setPanel(id)}
@@ -308,7 +302,7 @@ function DesignDetails({ d, panel, label }: { d: Design; panel: Panel; label: st
           id="reviews"
           question="Do reviews pass the first time?"
           takeaway={d.reviews.takeaway}
-          design="@critic starts fresh, then checks earlier findings first. A second rejection moves the job to a new worker. After three, the owner decides."
+          design="@critic starts fresh, then checks earlier findings first. After two rejections, the owner decides."
         >
           <Reviews reviews={d.reviews} />
         </Picture>

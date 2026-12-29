@@ -3,7 +3,7 @@ import { activityLabel, checkTimes, currentRun, foldActivity, isOverdue, plainWa
 import { modelLabel, providerLabel } from "./model-label";
 import { RunningJobs, ViewNow, pinLabel } from "./task-card";
 import { goalJobCounts, isBoardJob } from "./task-lanes";
-import { ahead, clockPT, finishPT } from "./attention-words";
+import { ahead, clockPT, finishPT, stuckReasonFor } from "./attention-words";
 import { useContext, useRef, useState } from "react";
 import { Markdown, useBbNavigate } from "@get-bb/plugin-sdk/app";
 import type { Goal, Task } from "../contract";
@@ -11,7 +11,7 @@ import { cn } from "@/lib/utils";
 import { Dialog, DialogClose, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Icon } from "@/components/ui/icon";
 import {
-  AnswerLinks,
+  AnswerLink,
   AttentionPicture,
   CONCEPT_A_VARS,
   ErrorLine,
@@ -128,8 +128,8 @@ function TaskDetail({
   const runningJob = useContext(RunningJobs).get(taskId);
   const pictureNow = useContext(ViewNow);
   const attention = useContext(AttentionPicture);
-  const profiles = useLive(() => rpc.call("harness_list", null), []);
-  const { data, error } = useLive(() => rpc.call("task_get", { id: taskId }), [taskId]);
+  const profiles = useLive(() => rpc.call("harness_list", null), [], { cacheKey: "harness_list" });
+  const { data, error } = useLive(() => rpc.call("task_get", { id: taskId }), [taskId], { cacheKey: `task_get:${taskId}` });
   // Tick on the same local timer as other surfaces: when a check falls due or its next check
   // passes, the open dialog updates at that moment instead of at the next refetch.
   const now = useViewNow(checkTimes(data?.watches ?? []), pictureNow);
@@ -146,7 +146,7 @@ function TaskDetail({
   // Count and list a goal's tasks exactly as the Tasks board does (no archived or cancelled ones).
   const goalCounts = task.kind === "goal" ? goalJobCounts(allTasks ?? [], task.goalId) : null;
   const children = goalCounts ? goalCounts.jobs : data.children.filter(isBoardJob);
-  // One state source with the goal strip, sidebar, board and thread Info.
+  // One state source with Tasks and Dashboard.
   const chip = taskChip(task, asks, attention, now);
   const worker = threads.find((t) => t.id === task.threadId) ?? null;
   const reviewer = threads.find((t) => t.id === task.reviewerThreadId) ?? null;
@@ -177,6 +177,7 @@ function TaskDetail({
   const finishTime = task.finishedAt ? clockPT(task.finishedAt, now) : null;
   const updatedTime = clockPT(task.updatedAt, now);
   const isStalled = chip?.label === "Stalled" || Boolean(task.status === "running" && runningJob?.overdue);
+  const stuckReason = isStalled || chip?.tone === "blocked" ? stuckReasonFor(attention, task.id) : null;
   const waitLabel = task.status === "running" && chip?.tone !== "blocked" && chip?.tone !== "you"
     ? plainWait(runningJob ? runningJob.waitingOn : task.waitingOn)
     : null;
@@ -221,7 +222,7 @@ function TaskDetail({
           ) : null}
         </div>
         <DialogTitle className="mt-2 text-[16px] font-semibold leading-[22px] tracking-[-0.015em] text-foreground">
-          {withoutIds(resolve(task.title))}
+          {task.kind === "goal" && goalLabel ? goalLabel : withoutIds(resolve(task.title))}
         </DialogTitle>
         {task.userIntro && !result && task.userIntro !== task.title ? (
           <DialogDescription className="mt-1 text-[13px] leading-[19px] text-foreground/90">
@@ -259,6 +260,7 @@ function TaskDetail({
 
       {/* Scrollable body */}
       <div className="flex min-h-0 flex-1 flex-col gap-3.5 overflow-y-auto px-4 py-3.5">
+        <ErrorLine error={error} />
         {questions.length > 0 ? (
           <div className="flex flex-col gap-1.5 rounded-[7px] border border-[var(--ca-you-line)] bg-[var(--ca-you-fill)] px-3 py-2.5">
             <span className="flex items-center gap-1.5 text-[12px] font-semibold text-[var(--ca-you-text)]">
@@ -270,7 +272,7 @@ function TaskDetail({
                 <li key={index} className="min-w-0 text-[13px] leading-[18.5px] text-foreground [overflow-wrap:anywhere]">
                   <p className="whitespace-pre-wrap">{text}</p>
                   <p className="mt-0.5 text-[12px] font-semibold text-[var(--ca-you-text)]">
-                    <AnswerLinks sentence places={[place]} />
+                    <AnswerLink sentence place={place} />
                   </p>
                 </li>
               ))}
@@ -283,6 +285,10 @@ function TaskDetail({
             <p className="whitespace-pre-wrap break-words text-foreground [overflow-wrap:anywhere]">
               {withoutGpuHours(plainWithGoals(resolve(task.attention), goals))}
             </p>
+          </div>
+        ) : stuckReason && questions.length === 0 ? (
+          <div className="rounded-[7px] border border-surface-destructive-border bg-[var(--ca-stuck-fill)] px-3 py-2.5 text-[13px] leading-[18.5px]">
+            <p className="whitespace-pre-wrap break-words text-foreground [overflow-wrap:anywhere]">{stuckReason}</p>
           </div>
         ) : null}
 
@@ -301,7 +307,7 @@ function TaskDetail({
                 <li key={w.id} className="flex items-start gap-2.5 px-3 py-2">
                   <Icon
                     name="Clock"
-                    className={cn("mt-0.5 size-3.5 shrink-0", isOverdue(w, now) ? "text-[var(--ca-stuck)]" : "text-muted-foreground")}
+                    className={cn("mt-0.5 size-3.5 shrink-0", isOverdue(w, now) && isStalled ? "text-[var(--ca-stuck)]" : "text-muted-foreground")}
                   />
                   <div className="min-w-0 flex-1">
                     <div className="flex flex-wrap items-center gap-1.5">
@@ -324,8 +330,15 @@ function TaskDetail({
                     ) : null}
                   </div>
                   {isOverdue(w, now) ? (
-                    <span className="shrink-0 rounded-[4px] border border-surface-destructive-border bg-[var(--ca-stuck-fill)] px-1.5 py-0 text-[11.5px] font-medium text-[var(--ca-stuck-text)]">
-                      overdue
+                    <span
+                      className={cn(
+                        "shrink-0 rounded-[4px] px-1.5 py-0 text-[11.5px] font-medium",
+                        isStalled
+                          ? "border border-surface-destructive-border bg-[var(--ca-stuck-fill)] text-[var(--ca-stuck-text)]"
+                          : "bg-surface-recessed text-muted-foreground",
+                      )}
+                    >
+                      {isStalled ? "overdue" : "past estimate"}
                     </span>
                   ) : w.nextCheckAt && w.nextCheckAt > now && w.phase === "watching" ? (
                     <span className="shrink-0 text-[12px] tabular-nums text-muted-foreground" title={pt(w.nextCheckAt)}>

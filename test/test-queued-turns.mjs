@@ -1,10 +1,10 @@
-import { withReview } from "./review-fixture.mjs";
+import { bootTeam } from "./team-fixture.mjs";
+import { makeThreadResponse } from "./fake-host.mjs";
 import assert from "node:assert/strict";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { createFakePluginHost, makeThreadResponse } from "./fake-host.mjs";
 process.env.BB_TEAM_IDLE_RECHECK_MS = "80";
 const { default: plugin } = await import("../dist/server.js");
 
@@ -21,65 +21,28 @@ async function writeSkills(dir) {
 test("queued messages between turns are not stops, and replies join a running turn", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "bb-team-queued-"));
   await writeSkills(join(root, ".bbot", "roles"));
-  const threads = new Map();
+  t.after(() => rm(root, { recursive: true, force: true }));
   const queues = new Map();
   const retries = [];
   let history = [];
-  const sent = [];
   let refuseSteer = false;
-  let n = 0;
-  let host = createFakePluginHost({
-    pluginId: "bbot",
+  const { host, threads, sent, live, ok } = await bootTeam(t, plugin, {
+    root,
     agentSkillIds: ["agent-team-commands"],
-    sdk: {
-      projects: { list: async () => [{ id: "proj_test", name: "Workspace", sources: [{ path: root, isDefault: true }] }] },
-      providers: { list: async () => [] },
-      threads: {
-        get: async ({ threadId }) => {
-          const thread = threads.get(threadId);
-          if (!thread) throw Object.assign(new Error("missing"), { status: 404 });
-          return thread;
-        },
-        spawn: async (payload) => {
-          const thread = makeThreadResponse({ id: `thr_${++n}`, status: "idle", title: payload.title });
-          threads.set(thread.id, thread);
-          return thread;
-        },
-        send: async (payload) => {
-          if (refuseSteer && payload.mode === "steer-if-active") throw new Error("Thread is not active");
-          sent.push(payload);
-        },
-        queuedMessages: { list: async ({ threadId }) => queues.get(threadId) ?? [], delete: async () => ({}) },
-        update: async () => {},
-        stop: async () => {},
-        archive: async () => {},
-        events: { list: async () => history },
-        retry: async (arg) => {
-          retries.push(arg);
-          threads.get(arg.threadId).status = "active";
-          return { delivery: "sent", ok: true, attempt: 2 };
-        },
+    threadSdk: ({ threads: map, sent: out }) => ({
+      send: async (payload) => {
+        if (refuseSteer && payload.mode === "steer-if-active") throw Object.assign(new Error("Thread is not active"), { status: 409 });
+        out.push(payload);
       },
-    },
+      queuedMessages: { list: async ({ threadId }) => queues.get(threadId) ?? [], delete: async () => ({}) },
+      events: { list: async () => history },
+      retry: async (arg) => {
+        retries.push(arg);
+        map.get(arg.threadId).status = "active";
+        return { delivery: "sent", ok: true, attempt: 2 };
+      },
+    }),
   });
-  t.after(async () => {
-    await host.harness.lifecycle.dispose();
-    await rm(root, { recursive: true, force: true });
-  });
-  await plugin(host.bb);
-  const db = host.bb.storage.database();
-  for (const [key, id] of [["chiefThreadId", "thr_chief"], ["relayThreadId", "thr_relay"]]) {
-    threads.set(id, makeThreadResponse({ id, status: "idle" }));
-    db.prepare("INSERT INTO strings (key, value) VALUES (?, ?)").run(key, id);
-  }
-  host = await host.harness.lifecycle.reload(plugin);
-  const live = host.bb.storage.database();
-  live.prepare("UPDATE meta SET value = 0 WHERE key = 'chiefStale'").run();
-  const ok = async (argv, threadId) => {
-    const r = await withReview(host, argv, { threadId, projectId: "proj_test" });
-    assert.equal(r.exitCode, 0, r.stderr);
-    return r.stdout;
-  };
   const id = "light-job";
   const row = () => host.bb.storage.database().prepare("SELECT status, thread_id, silent_stops FROM tasks WHERE id = ?").get(id);
   await ok(["add", "Light job", "--name", id, "--to", "bench", "--level", "standard", "--for-user", "Theme.", "--start"], "thr_chief");

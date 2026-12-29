@@ -1,6 +1,6 @@
 Tell the Chief what you want and how you'll know it works. Each goal gets its own lead, who splits the work into jobs for specialist agents and brings the results back to you.
 
-- **Tasks** draws each goal as a map of its jobs, so you can see what's running and what's waiting on it.
+- **Tasks** opens on **Columns** for each goal's running, waiting and finished jobs, with a **Map** switch to see how jobs depend on each other.
 - **Overview** lists the questions that need you, with running jobs and recent results.
 - **Dashboard** counts how work moves from your request to a finished job.
 - **Reviews** come from a separate agent by default. It can send a job back with numbered findings.

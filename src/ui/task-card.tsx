@@ -3,7 +3,7 @@ import { useBbNavigate } from "@get-bb/plugin-sdk/app";
 import type { Task } from "../contract";
 import type { AttentionJob } from "../attention";
 import { Icon } from "@/components/ui/icon";
-import { ahead, clockPT, finishPT } from "./attention-words";
+import { ahead, clockPT, finishPT, stuckReasonFor } from "./attention-words";
 import {
   AttentionPicture,
   STALLED_TOOLTIP,
@@ -28,7 +28,7 @@ export function taskTitle(task: Pick<Task, "id" | "title">): string {
   return withoutIds(task.title === task.id ? task.title.replace(/-/g, " ") : task.title);
 }
 
-/** What a job waits on in a few plain words ("rack9"), the same words as the sidebar. */
+/** What a job waits on in a few plain words ("rack9"). */
 export function shortWait(waitingOn: string | null | undefined): string | null {
   return plainWait(waitingOn);
 }
@@ -58,7 +58,8 @@ export function TaskCard({
   const job = useContext(RunningJobs).get(task.id);
   const now = useContext(ViewNow);
   // One state source with the dialog, Tasks and Overview: a failed job reads Failed, not Running.
-  const chip = taskChip(task, asks, useContext(AttentionPicture), now);
+  const attention = useContext(AttentionPicture);
+  const chip = taskChip(task, asks, attention, now);
   const tone = chip?.tone ?? taskTone(task, asks);
   const detail = task.status === "done" ? task.userOutcome : task.userIntro;
   const title = taskTitle(task);
@@ -66,7 +67,8 @@ export function TaskCard({
   const taskAsks = asks.get(task.id) ?? [];
   const primaryAsk = taskAsks[0] ?? null;
   const isStalled = chip?.label === "Stalled" || Boolean(task.status === "running" && job?.overdue);
-  const hasOverdueWatch = task.status === "running" && (task.overdueWatches ?? 0) > 0 && !isStalled && tone !== "blocked" && tone !== "you";
+  const stuckReason = isStalled || tone === "blocked" ? stuckReasonFor(attention, task.id) : null;
+  const stalledTip = stuckReason ?? STALLED_TOOLTIP;
   const waiting = task.status === "running" && tone !== "blocked" && tone !== "you" ? (job ? job.waitingOn : task.waitingOn ?? null) : null;
   const waitLabel = shortWait(waiting);
   const glyph = chip?.glyph ?? (waitLabel ? "next" : glyphFor(task.status, tone));
@@ -75,7 +77,7 @@ export function TaskCard({
   const stateWord = replaced ? "Replaced" : (chipWord ?? waitWord ?? (tone === "you" ? "Needs you" : STATE_WORD[task.status]));
   const isDone = tone === "done";
   const blockCue =
-    tone === "blocked" && task.attention ? previewText(task.attention) : null;
+    tone === "blocked" ? (task.attention ? previewText(task.attention) : stuckReason) : null;
   const approvalGateCue =
     !isDone &&
     tone === "next" &&
@@ -100,8 +102,7 @@ export function TaskCard({
   const updateShown = shownAt !== null && Math.floor(shownAt / 60000) === Math.floor(task.updatedAt / 60000);
   const tooltip = [
     detailPreview !== visibleCue && detailPreview,
-    isStalled && STALLED_TOOLTIP,
-    hasOverdueWatch && "Check overdue",
+    isStalled && stalledTip !== visibleCue && stalledTip,
     waitLabel && stateWord !== `Waiting on ${waitLabel}` && `Waiting on ${waitLabel}`,
     !updateShown && `Updated ${pt(task.updatedAt)}`,
     ...(outside ?? []),
@@ -222,7 +223,7 @@ export function TaskCard({
 
       <div className="mt-[5px] flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 text-[12px] leading-[16px]">
         <span
-          title={isStalled ? STALLED_TOOLTIP : undefined}
+          title={isStalled ? stalledTip : undefined}
           className={cn(
             "inline-flex min-w-0 max-w-full items-center gap-[5px]",
             isDone && glyph !== "next"
@@ -236,14 +237,6 @@ export function TaskCard({
           <StateGlyph kind={glyph} pulse={glyph === "run" && task.status === "running" && tone === "active"} />
           <span className="truncate">{stateWord}</span>
         </span>
-        {hasOverdueWatch ? (
-          <span
-            data-watch-overdue="true"
-            className="rounded-[4px] border border-surface-destructive-border bg-[var(--ca-stuck-fill)] px-1.5 py-0 text-[11px] font-semibold leading-4 text-[var(--ca-stuck-text)]"
-          >
-            overdue
-          </span>
-        ) : null}
         {task.assignee ? (
           <span className="shrink-0 text-[color:color-mix(in_srgb,var(--foreground)_72%,var(--background))]">
             @{task.assignee}

@@ -13,8 +13,6 @@ import {
   shortDayPT,
   shortTaskName,
   taskReferences,
-  dependencySummary,
-  feedText,
   plainWithGoals,
   roleLabel,
   withoutIds,
@@ -29,26 +27,6 @@ test("plainWithGoals and withoutIds remove every internal ID including thread id
   assert.equal(plainWithGoals(`→ ${fixtureId("O", 20)}'s lead: update theme`, goals), "→ theme-refresh's lead: update theme");
   assert.equal(plainWithGoals(`${fixtureId("C", 261)} resolved: checked ${fixtureId("O", 19)}`, goals), "resolved: checked app-v2.1");
   assert.equal(withoutIds(`Worker thread thr_abc123_xy for ${fixtureId("o", 20)}'s job (${fixtureId("A", 7)}, ${fixtureId("C", 12)})`), "Worker thread the thread for the goal's job");
-  assert.equal(feedText("concern", `${fixtureId("C", 261)} resolved: verified ${fixtureId("O", 20)}`), "Concern resolved: verified");
-});
-
-test("dependencySummary resolves task titles and never falls back to raw task ids", () => {
-  const allTasks = [
-    { id: "palette-task", title: "Palette update" },
-    { id: "header-status-task", title: "Header status line" },
-    { id: "board-layout-task", title: "Board layout update" },
-  ];
-  assert.equal(dependencySummary(["palette-task"], allTasks), "Waiting on Palette update");
-  assert.equal(
-    dependencySummary(["palette-task", "header-status-task"], allTasks),
-    "Waiting on Palette update and Header status line",
-  );
-  assert.equal(
-    dependencySummary(["palette-task", "header-status-task", "board-layout-task"], allTasks),
-    "Waiting on Palette update and 2 more",
-  );
-  assert.equal(dependencySummary(["unknown-slug-1", "unknown-slug-2"], allTasks), "Waiting on 2 earlier tasks");
-  assert.equal(dependencySummary(["unknown-slug-1"], undefined, "After"), "After 1 earlier task");
 });
 
 test("roleLabel maps internal coordinator/worker/goal labels to plain words", () => {
@@ -115,7 +93,6 @@ test("Tasks surfaces stay dense, keep UI sans on non-code text, cap map card wid
   const mapView = readFileSync(new URL("src/ui/map-view.tsx", root), "utf8");
   const teamView = readFileSync(new URL("src/ui/team-view.tsx", root), "utf8");
   const taskDialog = readFileSync(new URL("src/ui/task-dialog.tsx", root), "utf8");
-  const attention = readFileSync(new URL("src/ui/attention.tsx", root), "utf8");
   const common = readFileSync(new URL("src/ui/common.tsx", root), "utf8");
 
   // UI sans only (no monospace Tailwind class on labels, handles, counts, or times)
@@ -125,7 +102,6 @@ test("Tasks surfaces stay dense, keep UI sans on non-code text, cap map card wid
     ["map-view.tsx", mapView],
     ["team-view.tsx", teamView],
     ["task-dialog.tsx", taskDialog],
-    ["attention.tsx", attention],
     ["common.tsx", common],
   ]) {
     assert.doesNotMatch(src, /\bfont-mono\b/, `${name} should use UI sans (mono only for code)`);
@@ -201,51 +177,37 @@ test("partitionActiveTasks & activeWaitPhrase keep running, review, failed, and 
   ];
   const attention = {
     now,
-    chief: { threadId: "thr_c", state: "idle", askCount: 0, running: [] },
+    chief: { state: "idle", running: [] },
     goals: [
       {
         key: "g19",
-        title: "app-v2.1",
         leadTitle: "app-v2.1",
-        leadThreadId: "thr_19",
         state: "waiting",
         running: [
           {
             taskId: "app-staging",
             title: "Redeploy app staging",
             text: "Redeploy app staging",
-            member: "rollout",
             startedAt: now - 3600_000,
             expectedAt: null,
-            pastMedian: true,
             overdue: false,
             waitingOn: "rack9",
           },
         ],
-        nextResultAt: null,
-        doneAt: null,
-        lastUpdateAt: null,
         nextUpdateAt: null,
         updateLateMs: 0,
         hold: null,
         askCount: 0,
-        stuckCount: 0,
       },
       {
         key: "g20",
-        title: "theme-refresh",
         leadTitle: "theme-refresh",
-        leadThreadId: "thr_20",
         state: "failed",
         running: [],
-        nextResultAt: null,
-        doneAt: null,
-        lastUpdateAt: null,
         nextUpdateAt: null,
         updateLateMs: 0,
         hold: null,
         askCount: 0,
-        stuckCount: 1,
       },
     ],
     asks: [],
@@ -254,16 +216,12 @@ test("partitionActiveTasks & activeWaitPhrase keep running, review, failed, and 
         key: "g20-err-errored-job",
         kind: "errored",
         text: "theme-refresh: Errored job stopped with an error",
-        threadId: "thr_err",
         taskId: "errored-job",
         goalKey: "g20",
       },
     ],
     runningCount: 0,
     waitingCount: 1,
-    nextResultAt: null,
-    recentDone: [],
-    doneLast24hCount: 0,
   };
 
   // Fleet-wide: 1 waiting (matches attention.waitingCount), 1 checking (separate), 1 failed excluded from running -> blocked
@@ -282,7 +240,7 @@ test("partitionActiveTasks & activeWaitPhrase keep running, review, failed, and 
   assert.equal(redesign.waitPhrase, null);
 
   // Multiple waiting jobs: same target vs distinct targets
-  const waitPrd = { taskId: "a", text: "a", member: "rollout", startedAt: now, expectedAt: null, pastMedian: false, overdue: false, waitingOn: "rack9" };
+  const waitPrd = { taskId: "a", text: "a", startedAt: now, expectedAt: null, overdue: false, waitingOn: "rack9" };
   const waitPrd2 = { ...waitPrd, taskId: "b" };
   const waitApproval = { ...waitPrd, taskId: "c", waitingOn: "an approval" };
   const activeWithEta = { ...waitPrd, taskId: "d", waitingOn: null, expectedAt: now + 600_000 };
@@ -342,7 +300,7 @@ test("times use the same clock without repeated zone names or estimate labels", 
   const overview = [new URL("../PLUGIN_OVERVIEW.md", import.meta.url), new URL("../../PLUGIN_OVERVIEW.md", import.meta.url)].find((u) => existsSync(u));
   assert.ok(overview, "Could not locate PLUGIN_OVERVIEW.md");
   assert.doesNotMatch(readFileSync(overview, "utf8"), /\b(?:P[SD]?T|California|Pacific|Expected)\b|so far/, "PLUGIN_OVERVIEW.md");
-  for (const path of ["app.tsx", "src/ui/attention.tsx", "src/ui/attention-words.ts",
+  for (const path of ["app.tsx", "src/ui/attention-words.ts",
     "src/ui/team-view.tsx", "src/ui/task-card.tsx", "src/ui/task-dialog.tsx", "src/ui/common.tsx", "src/ui/design-view.tsx", "src/design.ts"]) {
     assert.doesNotMatch(readFileSync(new URL(path, root), "utf8"), /\b(?:P[SD]?T|California|Pacific|Expected)\b|so far/, path);
   }
@@ -363,8 +321,6 @@ test("Overview lists checks separately and only time-limited results say 24h", (
   assert.match(overview, /<span>Running<\/span>[\s\S]*?\{running.length\}\s*<\/div>\s*<\/div>\s*<div[^>]*>[\s\S]*?<span>Being checked<\/span>[\s\S]*?\{checking.length\}/);
   assert.doesNotMatch(overview, /in review/i);
   assert.equal(overview.match(/Finished · 24h/g)?.length, 2);
-  assert.match(source("attention"), /Finished · 24h/);
-  assert.doesNotMatch(source("attention"), /As of |in 24h/);
   const dialog = source("task-dialog");
   assert.match(dialog, /updatedTime !== startTime && updatedTime !== finishTime/);
 });
@@ -385,9 +341,9 @@ test("stalled and waiting tasks show one full status per surface while preservin
   const common = source("../src/ui/common.tsx");
   const card = source("../src/ui/task-card.tsx");
   const dialog = source("../src/ui/task-dialog.tsx");
-  const app = source("../app.tsx");
 
-  assert.match(common, /export const STALLED_TOOLTIP = "Taking longer than usual with no recent activity";/);
+  assert.match(source("../src/ui/attention-words.ts"), /export const STALLED_TOOLTIP = "Taking longer than usual with no recent activity";/);
+  assert.match(common, /export \{ STALLED_TOOLTIP \} from "\.\/attention-words";/);
   assert.match(common, /title=\{title \?\? \(word === "Stalled" \? STALLED_TOOLTIP : undefined\)\}/);
 
   // Task card: single full status word ("Stalled" or "Waiting on <target>"), no second "stalled" or cue row
@@ -395,23 +351,12 @@ test("stalled and waiting tasks show one full status per surface while preservin
   assert.doesNotMatch(card, />\s*stalled\s*<\/span>/);
   assert.doesNotMatch(card, /Waiting on \{waitLabel\}/);
   assert.match(card, /const waitWord = waitLabel \? `Waiting on \$\{waitLabel\}` : null;/);
-  assert.match(card, /title=\{isStalled \? STALLED_TOOLTIP : undefined\}/, "the pill shows the waiting words; no tooltip repeats them");
+  assert.match(card, /const stalledTip = stuckReason \?\? STALLED_TOOLTIP;/);
+  assert.match(card, /title=\{isStalled \? stalledTip : undefined\}/, "the pill shows the waiting words; stalled pill carries the plain-word stuck reason or fallback");
 
   // Task dialog: header chip carries the full status and tooltip; metadata row omits duplicate Status/Waiting on; Checks keeps next check
   assert.doesNotMatch(dialog, /label:\s*"Status",\s*value:\s*"stalled"/);
   assert.doesNotMatch(dialog, /label:\s*"Waiting on"/);
   assert.match(dialog, /<StateChip status=\{task\.status\} tone=\{chip\.tone\} label=\{chip\.label\} glyph=\{chip\.glyph\} title=\{chip\.title\} \/>/);
   assert.match(dialog, /next check \{clockPT\(w\.nextCheckAt, now\)\}/);
-
-  // Thread Info: chip carries full status and tooltip; TaskActivityLine no longer repeats t.waitingOn
-  assert.match(app, /<StateChip compact status=\{t\.status\} tone=\{chip\.tone\} label=\{chip\.label\} glyph=\{chip\.glyph\} title=\{chip\.title\} \/>/);
-  assert.doesNotMatch(app, /t\.kind === "goal" \|\| t\.waitingOn/);
-});
-
-test("quiet status dot meets >= 3:1 non-text contrast on light surfaces", () => {
-  const words = readFileSync(new URL("../src/ui/attention-words.ts", import.meta.url), "utf8");
-  const match = words.match(/quiet: "color-mix\(in srgb, var\(--foreground\) (\d+)%, transparent\)"/);
-  assert.ok(match, "expected Dot quiet tone color-mix percentage");
-  const pct = Number(match[1]);
-  assert.ok(pct >= 52 && pct <= 60, `expected quiet dot mix in 52-60%, got ${pct}%`);
 });

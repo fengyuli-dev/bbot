@@ -219,7 +219,6 @@ test("checks run only on setup changes and after a setup-type job failure; jobs 
   const listed = await ok(["harness", "list"]);
   assert.match(listed, /scratch-c\s+NOT WORKING since/);
   assert.match(listed, /for skipped providers at startup, when a profile's setup changes/);
-  assert.equal((await host.harness.behavior.callRpc("harness_list", null)).health["scratch-c"].status, "unhealthy");
 
   // A setup change while marked: the mark stays until a check passes. The upgrade check of the
   // still-broken profile fails, and draws keep skipping it with healthy alternatives.

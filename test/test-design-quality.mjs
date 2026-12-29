@@ -50,17 +50,7 @@ test("Dashboard: How it works has one question and one takeaway per picture, and
   assert.doesNotMatch(s, /\b(?:P[SD]?T|California|Pacific)\b|\bpp\b/);
 });
 
-test("Home Now: Running and Finished rows share one column template and never wrap the right column", () => {
-  const a = read("src/ui/attention.tsx");
-  const templates = [...a.matchAll(/@\[460px\]\/now:grid-cols-\[([^\]]+)\]/g)].map((m) => m[1]);
-  assert.ok(templates.length >= 2);
-  assert.equal(new Set(templates).size, 1);
-  assert.match(a, /"shrink-0 truncate text-right text-\[12px\] tabular-nums"/);
-});
-
-test("clickable strip parts and Show earlier look clickable; open work never vanishes from the bar", () => {
-  const a = read("src/ui/attention.tsx");
-  assert.match(a, /hover:bg-state-hover focus-visible:outline-none focus-visible:ring-1[\s\S]*?ChevronRight/);
+test("Show earlier looks clickable and open work never vanishes from the bar", () => {
   const d = read("src/ui/task-dialog.tsx");
   assert.match(d, /aria-expanded=\{expanded\}[\s\S]*?border border-\[var\(--ca-frame\)\][\s\S]*?ChevronDown/);
   const app = read("app.tsx");
@@ -68,18 +58,13 @@ test("clickable strip parts and Show earlier look clickable; open work never van
     assert.match(app, new RegExp(`width: \`\\$\\{${seg}\\}%\`, minWidth: 4`));
 });
 
-test("sidebar reserves a 16 px line while loading and only adds a pause reason on hover", () => {
-  const row = read("src/ui/attention.tsx").split("export function TeamRowLine")[1].split("type SetRowStatus")[0];
-  assert.match(row, /!data && !thread.parentThreadId/);
-  assert.match(row, /aria-hidden className="inline-block h-4 w-px"/);
-  assert.match(row, /\{row\.line\}/);
-  assert.deepEqual(row.match(/\btitle\s*=\{[^}]*\}/g), ["title={row.pause}"]);
-  assert.doesNotMatch(row.replace("title={row.pause}", ""), /tooltip|popover|hovercard|\btitle\s*=|row\.detail|on(?:Mouse|Pointer)Enter/i);
-});
-
-test("only a running goal with open tasks gets a running mark in Info", () => {
-  assert.match(read("app.tsx"), /<TaskActivityLine task=\{t\} running=\{chip\?\.glyph === "run"\}/);
-  assert.match(read("src/ui/common.tsx"), /running && open > 0 \? \(\s*<StateGlyph kind="run"[\s\S]*?<Icon name="LayoutList"/);
+test("Tasks page has one global Columns/Map switch defaulting to Columns and no per-goal switch", () => {
+  const app = read("app.tsx");
+  assert.match(app, /const \[goalView, setGoalView\] = useState<"columns" \| "map">\("columns"\);/);
+  assert.equal((app.match(/aria-label="View mode"/g) ?? []).length, 1, "one global View mode switch");
+  assert.match(app, /\(\["columns", "map"\] as const\)\.map/);
+  assert.match(app, /view=\{l\.goal \? goalView : "columns"\}/, "Other work stays in columns");
+  assert.doesNotMatch(app, /useState<"map" \| "columns">/);
 });
 
 test("finished results wrap independently and multi-column map cards stay compact", () => {
@@ -98,7 +83,6 @@ test("Flat layout: no left-edge accent bars or card shadows, inline status pills
     "src/ui/task-card.tsx",
     "src/ui/task-dialog.tsx",
     "src/ui/team-view.tsx",
-    "src/ui/attention.tsx",
   ];
   for (const file of uiFiles) {
     const src = read(file);
@@ -113,28 +97,25 @@ test("Flat layout: no left-edge accent bars or card shadows, inline status pills
 
 test("status palette: running green, needs you amber, failed red, waiting blue, finished and idle gray; map lines follow the task they lead into", () => {
   const common = read("src/ui/common.tsx");
-  assert.match(common, /"--ca-run": "#059669"/);
-  assert.match(common, /"--ca-run-text": "#047857"/);
-  assert.match(common, /"--ca-next": "#2563eb"/);
-  assert.match(common, /"--ca-next-text": "#1d4ed8"/);
+  assert.match(common, /"--ca-run": "light-dark\(#059669, #34d399\)"/);
+  assert.match(common, /"--ca-run-text": "light-dark\(#047857, #34d399\)"/);
+  assert.match(common, /"--ca-next": "light-dark\(#2563eb, #60a5fa\)"/);
+  assert.match(common, /"--ca-next-text": "light-dark\(#1d4ed8, #60a5fa\)"/);
   assert.doesNotMatch(common, /--ca-accent-ink/);
   assert.doesNotMatch(read("app.tsx"), /--ca-accent-ink/);
-  assert.doesNotMatch(read("src/ui/attention.tsx"), /--ca-accent-ink/);
-  for (const f of ["src/ui/common.tsx", "src/ui/attention.tsx", "src/ui/map-view.tsx", "src/ui/flow-view.tsx"])
+  for (const f of ["src/ui/common.tsx", "src/ui/map-view.tsx", "src/ui/flow-view.tsx"])
     assert.doesNotMatch(read(f), /#3b82f6/i, `${f}: single blue family (#2563eb / #1d4ed8)`);
-  assert.match(common, /"--ca-you-text": "#b45309"/);
-  assert.match(common, /"--ca-stuck-text": "#b91c1c"/);
-  assert.match(common, /"--ca-done-icon": "#71717a"/);
+  assert.match(common, /"--ca-you-text": "light-dark\(#b45309, #fbbf24\)"/);
+  assert.match(common, /"--ca-stuck-text": "light-dark\(#b91c1c, #f87171\)"/);
+  assert.match(common, /"--ca-done-icon": "light-dark\(#71717a, #a1a1aa\)"/);
   assert.match(common, /if \(word\.startsWith\("Waiting on "\) \|\| glyph === "next" \|\| glyph === "notstarted"\) return TONE\.next\[kind\];/);
   const words = read("src/ui/attention-words.ts");
-  assert.match(words, /waiting: "waiting",\n  idle: "quiet",\n  finished: "quiet",/);
   assert.match(words, /waiting: \{ chipTone: "done", glyph: "next" \}/);
-  assert.match(words, /running: "var\(--st-run-text, #047857\)"/);
   const map = read("src/ui/map-view.tsx");
   assert.match(map, /const hue = edgeHue\(graph\.byRef\.get\(e\.to\)\?\.task, asks, jobs\);/);
   assert.match(map, /return job\.waitingOn \? "next" : "run";/);
   assert.match(map, /return task\.waitingOn \? "next" : "run";/);
-  for (const f of ["app.tsx", "src/ui/common.tsx", "src/ui/attention.tsx", "src/ui/task-card.tsx", "src/ui/map-view.tsx"])
+  for (const f of ["app.tsx", "src/ui/common.tsx", "src/ui/task-card.tsx", "src/ui/map-view.tsx"])
     assert.doesNotMatch(read(f), /var\(--primary\) (?:6|10|82|85)%/, `${f}: running is never blue`);
 });
 

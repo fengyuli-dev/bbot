@@ -324,20 +324,30 @@ export function buildDesign(db: Database, input: DesignInput): Design {
         const nonEmpty = cycles.filter((c) => c.length > 0);
         const verdicts = nonEmpty.flat();
         const fixes = verdicts.filter((x) => x.v === "fix");
-        // Design: after three failed rounds the owner decides. The board hands the job to its owner
-        // ("Review did not converge"); a fourth round after that handoff is the owner's call.
-        const pastThreeWithoutOwner = nonEmpty.some((cycle) => {
+        // Design: after two rejected reviews the owner decides. The board hands the job to its owner
+        // ("Review did not converge"); a third round after that handoff is the owner's call. Older
+        // jobs followed the prior step-up rule ("its review requested changes 2 times") and are left
+        // out of this check rather than counted as owner decisions.
+        let pastTwoChecked = false;
+        let pastTwoWithoutOwner = false;
+        let pastTwoSteppedUp = false;
+        for (const cycle of nonEmpty) {
           const cycleFixes = cycle.filter((x) => x.v === "fix");
-          const third = cycleFixes[2];
-          const fourth = cycle[3];
-          if (!third || cycle.length <= 3) return false;
-          const handedOver = rows.some(
-            (r) => r.kind === "status" && /did not converge/i.test(r.text) && r.at >= third.at && (!fourth || r.at <= fourth.at),
-          );
-          return !handedOver;
-        });
+          const second = cycleFixes[1];
+          const third = cycle[2];
+          if (!second || cycle.length <= 2) continue;
+          const inGap = (r: ActRow) => r.at >= second.at && (!third || r.at <= third.at);
+          if (rows.some((r) => r.kind === "level" && /review requested changes 2 times/i.test(r.text) && inGap(r))) {
+            pastTwoSteppedUp = true;
+            continue;
+          }
+          pastTwoChecked = true;
+          if (!rows.some((r) => r.kind === "status" && /did not converge/i.test(r.text) && inGap(r))) {
+            pastTwoWithoutOwner = true;
+          }
+        }
         const maxCycleRounds = nonEmpty.reduce((m, c) => Math.max(m, c.length), 0);
-        return { task, rounds: maxCycleRounds, first: verdicts[0]?.v ?? null, fixes: fixes.length, pastThreeWithoutOwner };
+        return { task, rounds: maxCycleRounds, first: verdicts[0]?.v ?? null, fixes: fixes.length, pastTwoChecked, pastTwoWithoutOwner, pastTwoSteppedUp };
       })
       .filter((x) => x.rounds > 0);
     const firstPass = per.filter((x) => x.rounds === 1 && x.fixes === 0 && x.first === "pass").length;
@@ -381,7 +391,9 @@ export function buildDesign(db: Database, input: DesignInput): Design {
     .slice(0, 7);
   const worstReview = rCur.per.filter((x) => x.fixes > 0).reduce<(typeof rCur.per)[number] | null>((w, x) => (!w || x.rounds > w.rounds ? x : w), null);
   const reworkLeader = [...reviewMemberRows].sort((a, b) => b.sentBack - a.sentBack)[0];
-  const pastThree = rCur.per.filter((x) => x.pastThreeWithoutOwner).sort((a, b) => b.rounds - a.rounds);
+  const pastTwo = rCur.per.filter((x) => x.pastTwoWithoutOwner).sort((a, b) => b.rounds - a.rounds);
+  const pastTwoRounds = rCur.per.filter((x) => x.pastTwoChecked).length;
+  const pastTwoSteppedUp = rCur.per.filter((x) => !x.pastTwoChecked && x.pastTwoSteppedUp).length;
 
   // Silent stops and agent errors, charged to the run that had them (board.ts onThreadIdle,
   // onThreadFailed, stepUp). Read every job with activity since the earlier window, from its first
@@ -885,17 +897,19 @@ export function buildDesign(db: Database, input: DesignInput): Design {
     },
     {
       id: "three-rounds",
-      rule: "After three failed rounds the owner decides",
-      expected: "After 3 failed rounds the job goes to its owner before any 4th",
-      actual: rounds.more
-        ? pastThree.length
-          ? `${pastThree.length} of ${rounds.more} went past 3 rounds without the owner deciding`
-          : `${rounds.more} went past 3 rounds, each after its owner decided`
-        : "None past 3 rounds",
+      rule: "After two rejected reviews the owner decides",
+      expected: "After 2 rejected reviews the job goes to its owner before any 3rd",
+      actual: pastTwoRounds
+        ? pastTwo.length
+          ? `${pastTwo.length} of ${pastTwoRounds} went past 2 rounds without the owner deciding`
+          : `${pastTwoRounds} went past 2 rounds, each after its owner decided`
+        : pastTwoSteppedUp
+          ? `None under the two-round rule (${pastTwoSteppedUp} earlier stepped up)`
+          : "None past 2 rounds",
       prevActual: null,
       trend: null,
-      status: pastThree.length ? "bad" : "ok",
-      example: pastThree[0] ? example(pastThree[0].task.id, `${pastThree[0].rounds} review rounds, no handoff to the owner`) : null,
+      status: pastTwo.length ? "bad" : "ok",
+      example: pastTwo[0] ? example(pastTwo[0].task.id, `${pastTwo[0].rounds} review rounds, no handoff to the owner`) : null,
     },
     {
       id: "stops",
@@ -942,7 +956,7 @@ export function buildDesign(db: Database, input: DesignInput): Design {
       prevActual: null,
       trend: null,
       status: input.openGoals > 3 ? "warn" : "ok",
-      example: oldestGoal && input.openGoals > 3 ? { ...example(oldestGoal.plan_task_id, `open since ${clock(oldestGoal.created_at)}`), label: `Oldest: ${plain(oldestGoal.title ?? "a goal", 60)}` } : null,
+      example: oldestGoal && input.openGoals > 3 ? { ...example(oldestGoal.plan_task_id, `open since ${clock(oldestGoal.created_at)}`), label: `Oldest: ${plain(tasksById.get(oldestGoal.plan_task_id)?.title ?? oldestGoal.title ?? "a goal", 60)}` } : null,
     },
     {
       id: "turns",
@@ -957,14 +971,6 @@ export function buildDesign(db: Database, input: DesignInput): Design {
   ];
 
   // ---------------- one-minute summary
-  const bad = checks.filter((c) => c.status === "bad");
-  const warn = checks.filter((c) => c.status === "warn");
-  const deviation = bad.length || warn.length
-    ? [
-        bad.length ? `Breaking the design: ${bad.map((c) => `${lower(c.rule)} (${c.actual})`).join("; ")}.` : "",
-        warn.length ? `Drifting: ${warn.map((c) => `${lower(c.rule)} (${c.actual})`).join("; ")}.` : "",
-      ].filter(Boolean).join(" ")
-    : "Every rule with a target is being met.";
   const change = (c: DesignCheck) => ({ rule: c.rule, actual: c.actual, before: c.prevActual ? c.prevActual.replace(/ before$/, "") : null });
   const better = checks.filter((c) => c.trend === "better").map(change);
   const worse = checks.filter((c) => c.trend === "worse").map(change);
@@ -973,7 +979,7 @@ export function buildDesign(db: Database, input: DesignInput): Design {
     : `No jobs finished in the last ${windowLabel}.`;
 
   return {
-    summary: { timeSink, deviation, better, worse },
+    summary: { timeSink, better, worse },
     handoffs,
     checks,
     routes: { takeaway: routesTakeaway, items: routes },
@@ -989,12 +995,11 @@ export function buildDesign(db: Database, input: DesignInput): Design {
       stepUps: [...stepUps.entries()].map(([reason, count]) => ({ reason, count })).sort((a, b) => b.count - a.count),
       worst: reviewExample(worstReview),
     },
-    stops: { takeaway: stopsTakeaway, runs: stopRuns, reviews: reviewRuns, stops: stopCount, failures: failCount, prevStops: prevStopCount, prevRuns: prevStopRuns, harnesses, tiers: tierRows },
+    stops: { takeaway: stopsTakeaway, runs: stopRuns, stops: stopCount, prevStops: prevStopCount, prevRuns: prevStopRuns, harnesses, tiers: tierRows },
     decisions: {
       takeaway: decisionsTakeaway,
       pauses: checked.length,
       pausesReturned: returned,
-      pausesForwarded: checked.length - returned,
       medianCheckMs: median(checkTimes),
       questionsToYou: waits.length,
       answered: answeredWaits.length,

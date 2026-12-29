@@ -1,4 +1,5 @@
 import { withReview } from "./review-fixture.mjs";
+import { bootTeam } from "./team-fixture.mjs";
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -12,87 +13,42 @@ const { default: plugin } = await import("../dist/server.js");
 const settle = () => new Promise((resolve) => setTimeout(resolve, 50));
 const text = (m) => m.input.map((b) => b.text).join("\n");
 
-async function boot(t, { failSendTo = new Set(), failDeleteQueueFor = new Set(), workspaceRoot, queuedByThread = new Map() } = {}) {
-  const threads = new Map();
-  const sent = [];
+async function boot(t, { failSendTo = new Set(), failDeleteQueueFor = new Set(), workspaceRoot, queuedByThread = new Map(), onSend } = {}) {
   const archived = [];
-  let n = 0;
   let qmSeq = 0;
-  let host = createFakePluginHost({
-    pluginId: "bbot",
-    sdk: {
-      projects: { list: async () => [{ id: "proj_test", name: "Workspace", sources: workspaceRoot ? [{ path: workspaceRoot, isDefault: true }] : [] }] },
-      providers: { list: async () => [] },
-      threads: {
-        get: async ({ threadId }) => {
-          const thread = threads.get(threadId);
-          if (!thread) throw Object.assign(new Error("missing"), { status: 404 });
-          return thread;
-        },
-        spawn: async (payload) => {
-          const thread = makeThreadResponse({ id: `thr_s${++n}`, status: "idle", title: payload.title });
-          threads.set(thread.id, thread);
-          return thread;
-        },
-        send: async (message) => {
-          if (failSendTo.has(message.threadId)) throw new Error("thread unreachable");
-          sent.push({ ...message, at: Date.now() });
-          if (queuedByThread.has(message.threadId)) {
-            queuedByThread.get(message.threadId).push({ id: `qm_${++qmSeq}`, content: message.input });
+  const f = await bootTeam(t, plugin, {
+    root: workspaceRoot, idPrefix: "thr_s", emptyTimeline: true,
+    threadSdk: ({ sent }) => ({
+      send: async (message) => {
+        onSend?.(message);
+        if (failSendTo.has(message.threadId)) throw Object.assign(new Error("thread unreachable"), { status: 404 });
+        sent.push({ ...message, at: Date.now() });
+        if (queuedByThread.has(message.threadId)) {
+          queuedByThread.get(message.threadId).push({ id: `qm_${++qmSeq}`, content: message.input });
+        }
+      },
+      archive: async ({ threadId }) => { archived.push(threadId); },
+      queuedMessages: {
+        list: async ({ threadId }) => [...(queuedByThread.get(threadId) ?? [])],
+        delete: async ({ threadId, queuedMessageId }) => {
+          if (failDeleteQueueFor.has(threadId)) throw new Error("queue delete failed");
+          const list = queuedByThread.get(threadId);
+          if (list) {
+            const i = list.findIndex((q) => q.id === queuedMessageId);
+            if (i >= 0) list.splice(i, 1);
           }
         },
-        update: async () => {},
-        archive: async ({ threadId }) => { archived.push(threadId); },
-        stop: async () => {},
-        events: { list: async () => [] },
-        timeline: async () => ({ rows: [], timelinePage: { olderCursor: null } }),
-        promptHistory: async () => [],
-        queuedMessages: {
-          list: async ({ threadId }) => [...(queuedByThread.get(threadId) ?? [])],
-          delete: async ({ threadId, queuedMessageId }) => {
-            if (failDeleteQueueFor.has(threadId)) throw new Error("queue delete failed");
-            const list = queuedByThread.get(threadId);
-            if (list) {
-              const i = list.findIndex((q) => q.id === queuedMessageId);
-              if (i >= 0) list.splice(i, 1);
-            }
-          },
-        },
       },
-    },
+    }),
   });
-  t.after(async () => host.harness.lifecycle.dispose());
-  await plugin(host.bb);
-  const db = host.bb.storage.database();
-  for (const [key, id] of [["chiefThreadId", "thr_chief"], ["relayThreadId", "thr_relay"]]) {
-    threads.set(id, makeThreadResponse({ id, status: "idle" }));
-    db.prepare("INSERT INTO strings (key, value) VALUES (?, ?)").run(key, id);
-  }
-  host = await host.harness.lifecycle.reload(plugin);
-  const live = host.bb.storage.database();
-  live.prepare("UPDATE meta SET value = 0 WHERE key = 'chiefStale'").run();
-  const cli = (argv, threadId) => withReview(host, argv, { threadId, projectId: "proj_test" });
-  const ok = async (argv, threadId) => {
-    const result = await cli(argv, threadId);
-    assert.equal(result.exitCode, 0, result.stderr);
-    return result.stdout;
-  };
-  const row = (id) => live.prepare("SELECT * FROM tasks WHERE id = ?").get(id);
-  const run = (id, thread, review = "none") => {
-    live.prepare(`UPDATE tasks SET status = 'running', review_mode = ?, thread_id = ? WHERE id = ?`).run(review, thread, id);
-    threads.set(thread, makeThreadResponse({ id: thread, status: "active" }));
-  };
-  const idle = async (thread) => {
-    const t = { ...threads.get(thread), status: "idle" };
-    threads.set(thread, t);
-    const { errors } = await host.harness.behavior.emitThreadEvent("thread.idle", { thread: t, lastAssistantText: "Waiting for the answer." });
+  f.archived = archived;
+  f.idle = async (thread) => {
+    const value = { ...f.threads.get(thread), status: "idle" };
+    f.threads.set(thread, value);
+    const { errors } = await f.host.harness.behavior.emitThreadEvent("thread.idle", { thread: value, lastAssistantText: "Waiting for the answer." });
     assert.deepEqual(errors, []);
   };
-  const desk = (handle, id) => {
-    threads.set(id, makeThreadResponse({ id, status: "idle" }));
-    live.prepare("UPDATE specialists SET desk_thread_id = ? WHERE handle = ?").run(id, handle);
-  };
-  return { host, threads, sent, archived, live, cli, ok, row, run, idle, desk };
+  return f;
 }
 
 test("a job that asks and waits is waiting, not stalled, and the answer reaches it", async (t) => {
@@ -232,7 +188,7 @@ test("late review findings and watcher updates reach the met goal's lead", async
   const lead = added.match(/@thread:(\S+)/)[1];
   await ok(["add", "Late review", "--name", "late-review", "--to", "bench", "--review", "after",
     "--for-user", "Check results.", "--start"], lead);
-  await ok(["done", "--summary", "Finished", "--for-user", "Finished."], row("late-review").thread_id);
+  await ok(["done", "--summary", "Checked results with evidence.", "--for-user", "Finished."], row("late-review").thread_id);
   await ok(["goal", "met", goal, "--evidence", "Criteria met"]);
   await ok(["review", "--changes", "Verify the measurement"], row("late-review").reviewer_thread_id);
   await settle();
@@ -387,7 +343,7 @@ test("finish, question and block reach the asker within a second; a failed sign-
     await ok(["add", name, "--name", name, "--to", "bench", "--review", "none", "--for-user", "Timing check."], "thr_chief");
     run(name, `thr_${name}`);
   }
-  await time("finish", ["done", "--summary", "Finished", "--for-user", "Finished."], "thr_t-done", /t-done[\s\S]*is DONE/);
+  await time("finish", ["done", "--summary", "Completed timing check.", "--for-user", "Finished."], "thr_t-done", /t-done[\s\S]*is DONE/);
   await time("question", ["ask", "chief", "A question?"], "thr_t-ask", /A question\?/);
   await time("block", ["block", "--reason", "Need a key"], "thr_t-block", /t-block[\s\S]*is BLOCKED/);
   console.log(`delivery in tests (ms): ${JSON.stringify(times)}`);
@@ -575,7 +531,7 @@ test("syncSkills avoids self-echo, skips workers in review, deduplicates queued 
   run("other-job", "thr_other_job");
   await ok(["add", "Reviewed job", "--name", "reviewed-job", "--to", "bench", "--review", "agent", "--for-user", "Work."], "thr_chief");
   run("reviewed-job", "thr_rev_worker", "agent");
-  await ok(["done", "--summary", "Done", "--for-user", "Done."], "thr_rev_worker");
+  await ok(["done", "--summary", "Completed reviewed work.", "--for-user", "Done."], "thr_rev_worker");
   const revThread = live.prepare("SELECT reviewer_thread_id FROM tasks WHERE id = 'reviewed-job'").get().reviewer_thread_id;
 
   // Baseline sync.

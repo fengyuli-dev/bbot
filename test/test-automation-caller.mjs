@@ -1,52 +1,16 @@
+import { bootTeam } from "./team-fixture.mjs";
 import assert from "node:assert/strict";
 import { tmpdir } from "node:os";
 import { test } from "node:test";
-import { createFakePluginHost, makeThreadResponse } from "./fake-host.mjs";
 import plugin from "../dist/server.js";
 
 // A `bb bbot` call with no BB thread is an automation script, never the user, unless the user's
 // own terminal puts `--as-user` first.
 test("thread-less calls are labeled automation; only --as-user from outside a thread is the user", async (t) => {
-  const threads = new Map();
-  const sent = [];
-  let seq = 0;
-  let host = createFakePluginHost({
-    pluginId: "bbot",
-    sdk: {
-      projects: { list: async () => [{ id: "proj_test", name: "Workspace", sources: [{ path: tmpdir(), isDefault: true }] }] },
-      providers: { list: async () => [] },
-      threads: {
-        get: async ({ threadId }) => {
-          const thread = threads.get(threadId);
-          if (!thread) throw Object.assign(new Error("missing"), { status: 404 });
-          return thread;
-        },
-        spawn: async (payload) => {
-          const thread = makeThreadResponse({ id: `thr_${++seq}`, status: "idle", title: payload.title });
-          threads.set(thread.id, thread);
-          return thread;
-        },
-        send: async (message) => { sent.push(message); },
-        update: async () => {},
-        archive: async () => {},
-        stop: async () => {},
-        events: { list: async () => [] },
-        timeline: async () => ({ rows: [] }),
-        promptHistory: async () => [],
-        queuedMessages: { list: async () => [], delete: async () => {} },
-      },
-    },
+  const { host, live, sent } = await bootTeam(t, plugin, {
+    root: tmpdir(), review: false,
+    threadSdk: () => ({ timeline: async () => ({ rows: [] }) }),
   });
-  t.after(async () => host.harness.lifecycle.dispose());
-  await plugin(host.bb);
-  const db = host.bb.storage.database();
-  for (const [key, id] of [["chiefThreadId", "thr_chief"], ["relayThreadId", "thr_relay"]]) {
-    threads.set(id, makeThreadResponse({ id, status: "idle" }));
-    db.prepare("INSERT INTO strings (key, value) VALUES (?, ?)").run(key, id);
-  }
-  host = await host.harness.lifecycle.reload(plugin);
-  const live = host.bb.storage.database();
-  live.prepare("UPDATE meta SET value = 0 WHERE key = 'chiefStale'").run();
   const automation = (argv) => host.harness.behavior.runCli(argv, { projectId: "proj_test" }, { automation: true });
   const user = (argv) => host.harness.behavior.runCli(["--as-user", ...argv], { projectId: "proj_test" });
   const textTo = (threadId) => sent.filter((m) => m.threadId === threadId).map((m) => m.input.map((p) => p.text).join("\n")).at(-1) ?? "";

@@ -54,9 +54,8 @@ Add custom domain specialists by creating `team-<handle>/SKILL.md` in the roles 
   anything the user will act on. Round 1 is a fully fresh review with no prior context. Later rounds
   receive earlier findings and the worker's answers, check those first, and raise new findings only
   if they break the brief or make the user-facing result wrong or unsafe (no style or nice-to-have
-  points). On a second rejection, step-up carries open findings, answers and the old thread's final
-  state. Only the Chief or lead may defer (`--review after`) or skip (`--review none`) a trivially
-  easy task's review. After three failed rounds the owner decides.
+  points). After two rejections the owner decides (no automatic third round). Only the Chief or lead
+  may defer (`--review after`) or skip (`--review none`) a trivially easy task's review.
   Goals always require `@critic` sign-off before announcing completion.
 - **Report once** with verified evidence. One sender only for `@writer`: when a project report
   covers the work, only the working job sends new report material (including failures and

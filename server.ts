@@ -8,14 +8,13 @@
 // a dashboard over all of it.
 import { PluginCliError, cliCommand, defineCli, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { AsyncLocalStorage } from "node:async_hooks";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { existsSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { plainWait, withoutGpuHours, withoutIds } from "./src/ui/plain";
-import { BOARD_MIGRATIONS, HARNESS_REASON_MIGRATIONS, Board, MAX_REVIEW_ROUNDS, NAME_RE, TEAM_MESSAGE_MARK, awaitingStart, nameFromTitle } from "./src/board";
-import { findInternalIds, internalIdError } from "./src/readable-names";
+import { BOARD_MIGRATIONS, HARNESS_REASON_MIGRATIONS, OUTBOX_MIGRATIONS, Board, MAX_REVIEW_ROUNDS, NAME_RE, TEAM_MESSAGE_MARK, awaitingStart } from "./src/board";
+import { internalIdError } from "./src/readable-names";
 import {
   CHANGED,
   CRITIC_SIGNOFF,
@@ -31,18 +30,14 @@ import {
   parseGoalLevel,
   parseReview,
   REVIEW_WORD,
-  NOTICE,
   REVIEW_MODES,
   STATUS_LABEL,
   FOLLOW_UP_LABEL,
   taskStatusLabel,
   TASK_STATUSES,
   WATCH_KINDS,
-  awaitsUserReview,
   reviewLabel,
   rpcContract,
-  type AgentCard,
-  type AgentRow,
   type Approval,
   type HarnessRole,
   type Goal,
@@ -53,20 +48,20 @@ import {
   type TaskStatus,
   type Watch,
 } from "./src/contract";
-import { CORRECTION_MIGRATIONS, correctionOffset, type Correction } from "./src/corrections";
-import { ANSWER_MIGRATIONS } from "./src/answers";
+import { ANSWER_MIGRATIONS, CORRECTION_MIGRATIONS } from "./src/answers";
 import { briefDigest, MAX_ITEMS, type BriefItem } from "./src/brief";
 import { Gitlab } from "./src/gitlab";
 import { cadenceMinutes, CAPACITY_CHANGE_MIGRATIONS, CAPACITY_MIGRATIONS, PROGRESS_MIGRATIONS } from "./src/progress";
 import { filterLeadTimelineRows, currentLeadTurnAnchor, isAgentTeamSectionThread, isThreadUnread, quietTurnReadDecision, type QuietTimelineRow, type QuietTurnReadDecision } from "./src/quiet-turns";
 import { Eta } from "./src/eta";
-import { buildAttention, type Attention, type AttentionInput } from "./src/attention";
+import { DISPATCH_EVERY_MS, GRACE_MS, nextChangeAt, type Answerer, type PendingStep } from "./src/activity";
+import { buildPicture, type Attention, type AttentionInput, type Unknown } from "./src/attention";
 import { buildFlowMap, extractWindowFlow, FLOW_ROLE_LABEL, flowWindows } from "./src/flow";
 import { type FlowHistorySdk, loadFlowHistory } from "./src/flow-history";
 import type { FlowMap } from "./src/flow-schema";
 import { loadTeamSkills } from "./src/skills";
 import { AGENT_MIGRATIONS, APPROVAL_EVIDENCE_MIGRATIONS, APPROVAL_QUESTION_MIGRATIONS, STARTERS, CRITIC, CRITIC_MIGRATIONS, FOLLOWUP_MIGRATIONS, FOUR_TIER_MIGRATIONS, GOAL_INBOX_MAX_MS, GOAL_INBOX_QUIET_MS, GOAL_MIGRATIONS, GOAL_START_MIGRATIONS, LEAD_BRIEF_MIGRATIONS, LEAD_NAME_MIGRATIONS, LEVEL_RENAME_MIGRATIONS, QUESTION_MIGRATIONS, REQUESTER_MIGRATIONS, RETIRED_SPECIALISTS_MIGRATIONS, STANDING_APPROVAL_MIGRATIONS, TEAM_MIGRATIONS, THREAD_UPDATES_DEDUP_MIGRATIONS, THREAD_UPDATES_MIGRATIONS, Team, USER_HOLD_MIGRATIONS, isUrgentBroadcast, isUrgentInboxLine, normalizeHandle, updateTextHash } from "./src/team";
-import { ANSWER_REMINDER_MS, PAUSE_ANSWERED_MIGRATIONS, PAUSE_MIGRATIONS, PAUSE_REMINDER_MIGRATIONS, REVIEW_MS, withoutLegacyFlags, type Pause } from "./src/pauses";
+import { ANSWER_REMINDER_MS, AUTHORITY_MIGRATIONS, PAUSE_ANSWERED_MIGRATIONS, PAUSE_MIGRATIONS, PAUSE_REMINDER_MIGRATIONS, REVIEW_MS, withoutLegacyFlags, type Pause } from "./src/pauses";
 import { abortableSleep, clip, clipMiddle, minutes, pt, run, setRunOverride } from "./src/util";
 import { WATCH_MIGRATIONS, WATCH_QUIET_MIGRATIONS, Watches, autoRunProblem, shellQuote, suggestAutoRun } from "./src/watches";
 import { BRAND_NAME, TIME_ZONE } from "./src/site";
@@ -185,15 +180,56 @@ export default async function plugin(bb: BbPluginApi) {
 
   const db = bb.storage.database();
   // Append-only: never reorder or edit shipped statements.
-  bb.storage.migrate(db, [...BOARD_MIGRATIONS, ...WATCH_MIGRATIONS, ...TEAM_MIGRATIONS, ...AGENT_MIGRATIONS, ...CRITIC_MIGRATIONS, ...GOAL_MIGRATIONS, ...FOLLOWUP_MIGRATIONS, ...LEAD_NAME_MIGRATIONS, ...APPROVAL_EVIDENCE_MIGRATIONS, ...APPROVAL_QUESTION_MIGRATIONS, ...LEAD_BRIEF_MIGRATIONS, ...LEVEL_RENAME_MIGRATIONS, ...REQUESTER_MIGRATIONS, ...QUESTION_MIGRATIONS, ...STANDING_APPROVAL_MIGRATIONS, ...FOUR_TIER_MIGRATIONS, ...PROGRESS_MIGRATIONS, ...CAPACITY_MIGRATIONS, ...RETIRED_SPECIALISTS_MIGRATIONS, ...USER_HOLD_MIGRATIONS, ...ANSWER_MIGRATIONS, ...CORRECTION_MIGRATIONS, ...PAUSE_MIGRATIONS, ...CAPACITY_CHANGE_MIGRATIONS, ...PAUSE_ANSWERED_MIGRATIONS, ...PAUSE_REMINDER_MIGRATIONS, ...THREAD_UPDATES_MIGRATIONS, ...WATCH_QUIET_MIGRATIONS, ...THREAD_UPDATES_DEDUP_MIGRATIONS, ...HARNESS_REASON_MIGRATIONS, ...GOAL_START_MIGRATIONS]);
+  bb.storage.migrate(db, [...BOARD_MIGRATIONS, ...WATCH_MIGRATIONS, ...TEAM_MIGRATIONS, ...AGENT_MIGRATIONS, ...CRITIC_MIGRATIONS, ...GOAL_MIGRATIONS, ...FOLLOWUP_MIGRATIONS, ...LEAD_NAME_MIGRATIONS, ...APPROVAL_EVIDENCE_MIGRATIONS, ...APPROVAL_QUESTION_MIGRATIONS, ...LEAD_BRIEF_MIGRATIONS, ...LEVEL_RENAME_MIGRATIONS, ...REQUESTER_MIGRATIONS, ...QUESTION_MIGRATIONS, ...STANDING_APPROVAL_MIGRATIONS, ...FOUR_TIER_MIGRATIONS, ...PROGRESS_MIGRATIONS, ...CAPACITY_MIGRATIONS, ...RETIRED_SPECIALISTS_MIGRATIONS, ...USER_HOLD_MIGRATIONS, ...ANSWER_MIGRATIONS, ...CORRECTION_MIGRATIONS, ...PAUSE_MIGRATIONS, ...CAPACITY_CHANGE_MIGRATIONS, ...PAUSE_ANSWERED_MIGRATIONS, ...PAUSE_REMINDER_MIGRATIONS, ...THREAD_UPDATES_MIGRATIONS, ...WATCH_QUIET_MIGRATIONS, ...THREAD_UPDATES_DEDUP_MIGRATIONS, ...HARNESS_REASON_MIGRATIONS, ...GOAL_START_MIGRATIONS, ...OUTBOX_MIGRATIONS, ...AUTHORITY_MIGRATIONS]);
   const team = new Team(db);
   team.seedIfEmpty();
 
   let changeTimer: ReturnType<typeof setTimeout> | null = null;
   // Attention state (see computeAttention), declared before any hook can run.
   const decisionState = new Map<number, { at: number; state: "open" | "closed" }>();
-  let attentionCache: { at: number; value: Attention } | null = null;
+  let attentionCache: { at: number; until: number; changesAt: number; value: Attention } | null = null;
   let attentionGen = 0;
+  /** When each conversation's last turn ended and each job last changed status, while the grace in src/activity.ts can matter. */
+  const turnEndedAt = new Map<string, number>();
+  const jobChangedAt = new Map<string, number>();
+  /**
+   * The last known state of each conversation, from good reads and turn events; null: it is gone. An
+   * event that is older than what is known, by bb's own `updatedAt`, changes nothing, nor does a read
+   * overtaken by a newer event.
+   */
+  type LiveThread = NonNullable<Awaited<ReturnType<Board["threadLookup"]>>>;
+  const lastLive = new Map<string, LiveThread | null>();
+  // updatedAt also changes on a read receipt. It orders row evidence only, never board actions.
+  // Distinct events can share a millisecond, so keep arrival order for ties.
+  const older = ({ id, updatedAt }: Pick<LiveThread, "id" | "updatedAt">) =>
+    (lastLive.get(id)?.updatedAt ?? -Infinity) > updatedAt;
+  const observe = (id: string, live: LiveThread | null): LiveThread | null => {
+    const last = lastLive.get(id);
+    if (last && live && older(live)) return last;
+    lastLive.delete(id);
+    lastLive.set(id, live);
+    if (lastLive.size > 2000) lastLive.delete(lastLive.keys().next().value as string);
+    return live;
+  };
+  const observeTurn = (thread: { id: string; updatedAt: number; queuedMessageCount?: number }, status: LiveThread["status"]) =>
+    observe(thread.id, { id: thread.id, status, archived: false, updatedAt: thread.updatedAt, queuedMessages: thread.queuedMessageCount ?? lastLive.get(thread.id)?.queuedMessages ?? 0 });
+  /** What a queue's messages were found to do, by conversation, for its number of messages then. */
+  const lastDrains = new Map<string, { count: number; drains: boolean }>();
+  /** The last picture was made without some read that failed: open pages ask again at every version check. */
+  let unread = false;
+  /** The conversations the last picture read, and the queued work bb last listed for them. */
+  let picturedThreads = new Set<string>();
+  let listedWork = new Map<string, string>();
+  let liveCheckedAt = 0;
+  const markRecent = (map: Map<string, number>, id: string, at = Date.now()) => {
+    const now = Date.now();
+    for (const [key, at] of map) if (now - at > 60_000) map.delete(key);
+    map.set(id, at);
+  };
+  /** Rebuilds the picture when it changes with time alone (nextChangeAt). */
+  let pictureTimer: ReturnType<typeof setTimeout> | null = null;
+  const bootId = randomUUID();
+  const attentionVersion = () => `${bootId}:${attentionGen}`;
   const changed = () => {
     attentionCache = null;
     decisionState.clear();
@@ -206,12 +242,9 @@ export default async function plugin(bb: BbPluginApi) {
   };
   bb.onDispose(() => {
     if (changeTimer) clearTimeout(changeTimer);
+    if (pictureTimer) clearTimeout(pictureTimer);
     preTurnAttention.clear();
   });
-  const notice = (title: string, body: string, taskId: string | null) => bb.realtime.publish(NOTICE, {
-    title: withoutIds(title), body: withoutGpuHours(withoutIds(body)), taskId,
-  });
-
   // Ids live in the plugin's own database (one file holds all team state);
   // older installs kept them in bb's key-value store.
   let chiefThreadId: string | null = team.str(CHIEF_KEY) ?? (await bb.storage.kv.get<string>(CHIEF_KEY)) ?? null;
@@ -444,9 +477,6 @@ export default async function plugin(bb: BbPluginApi) {
       if (task && (task.status === "done" || task.status === "cancelled") && goal?.status !== "met") return;
       const text = `[watch ${w.id}${w.taskId ? ` · ${w.taskId}` : ""}] ${message}`;
       if (task) board.log(task.id, "watcher", "watch", clip(message, 2000));
-      const update = w.outcome === "success" ? "Finished" : w.outcome === "failure" ? "Failed"
-        : w.outcome === "cancelled" ? "Cancelled" : w.overdue ? "Overdue" : w.lastError ? "Couldn’t check" : "Updated";
-      notice(plainWait(w.label) ?? "Task check", update, w.taskId);
       if (goal?.status === "met") {
         team.inboxPush(w.taskId, text, goalRecipient(goal.id), true);
         return;
@@ -467,13 +497,14 @@ export default async function plugin(bb: BbPluginApi) {
         }
       }
     },
+    watchAuthorized,
     changed,
     (name, vars) => team.tpl(name, vars),
   );
 
   const eta = new Eta(db, {
     get: (id) => board.get(id),
-    running: (assignee) => board.list({ status: ["running"] }).filter((t) => t.kind === "task" && t.assignee === assignee),
+    running: (assignee) => board.list({ status: ["running"], omitPendingHarness: true }).filter((t) => t.kind === "task" && t.assignee === assignee),
     maxParallel: (assignee) => team.get(assignee)?.maxParallel ?? 2,
     watches: (taskId) => watches.list({ includeFinished: false }).filter((w) => w.taskId === taskId),
     log: (taskId, actor, text) => board.log(taskId, actor, "eta", text),
@@ -498,12 +529,13 @@ export default async function plugin(bb: BbPluginApi) {
     },
     {
       changed,
-      notice,
       stopWatches: (taskId, note) => {
         watches.stopForTask(taskId, note);
       },
       activity: (taskId, actor, kind, text) => {
         criticFeed(taskId, actor, kind, text);
+        // A new or finished job, a verdict or a new agent: the next step starts in a moment.
+        if (["created", "status", "review", "thread", "ask"].includes(kind)) markRecent(jobChangedAt, taskId);
         if (kind === "status") void watches.checkTargetTask(taskId);
         // Each initial start gets a computed expected finish, recorded so the weekly review can check it.
         if (kind === "status" && /^(Backlog|Ready) → Running\b/.test(text)) {
@@ -613,31 +645,32 @@ export default async function plugin(bb: BbPluginApi) {
   // ------------------------------------------------------------ persistent threads
 
   /** Live state of a persistent thread: "missing" only when bb says it is gone. */
-  async function persistentState(threadId: string | null): Promise<{ status: string; title: string | null; visibility?: string; sectionId?: string | null } | "missing"> {
+  async function persistentState(threadId: string | null): Promise<{ status: string; visibility?: string; sectionId?: string | null } | "missing"> {
     if (!threadId) return "missing";
     try {
       const t = await bb.sdk.threads.get({ threadId });
       if (t.archivedAt !== null || t.deletedAt !== null) return "missing";
-      return { status: t.status, title: t.title, visibility: t.visibility, sectionId: t.sectionId ?? null };
+      return { status: t.status, visibility: t.visibility, sectionId: t.sectionId ?? null };
     } catch (e) {
       if ((e as { status?: number }).status === 404) return "missing";
       throw e;
     }
   }
 
-  async function teamSection(): Promise<string | null> {
+  async function teamSection(create = true): Promise<string | null> {
     const saved = team.str(SECTION_KEY) ?? (await bb.storage.kv.get<string>(SECTION_KEY));
+    if (!create && saved) return saved;
     try {
       const sections = await bb.sdk.threadSections.list();
       if (saved && sections.some((s) => s.id === saved)) return saved;
       const found = sections.find((s) => s.name === BRAND_NAME)
         ?? sections.find((s) => s.name === "bbot" || s.name === "BBot")
         ?? sections.find((s) => s.name === "Agent team");
-      const id = found?.id ?? (await bb.sdk.threadSections.create({ name: BRAND_NAME })).id;
-      team.setStr(SECTION_KEY, id);
+      const id = found?.id ?? (create ? (await bb.sdk.threadSections.create({ name: BRAND_NAME })).id : null);
+      if (id) team.setStr(SECTION_KEY, id);
       return id;
     } catch (e) {
-      bb.log.warn(`team section: ${String(e)}`);
+      if (create) bb.log.warn(`team section: ${String(e)}`);
       return null;
     }
   }
@@ -656,6 +689,8 @@ export default async function plugin(bb: BbPluginApi) {
 
   async function spawnPersistent(opts: {
     title: string;
+    /** The thread this one takes over from; its title is kept. */
+    replaces?: string | null;
     chain: (string | null | undefined)[];
     metadata: Record<string, string>;
     prompt: string;
@@ -670,7 +705,7 @@ export default async function plugin(bb: BbPluginApi) {
     const thread = await bb.sdk.threads.spawn({
       projectId: pid,
       environment: { type: "project-default" },
-      title: opts.title,
+      title: (opts.replaces && (await board.threadTitle(opts.replaces))) || opts.title,
       pinned: opts.pinned,
       ...(section ? { sectionId: section } : {}),
       ...(harness.providerId ? { providerId: harness.providerId } : {}),
@@ -690,17 +725,10 @@ export default async function plugin(bb: BbPluginApi) {
    * of the board's notices, which bb then shows as "Message from bbot"
    * instead of as the user's own messages. Runs on the easy level when woken.
    */
-  let relayNamed = false;
   function ensureRelay(): Promise<string> {
     return singleFlight("relay", async () => {
       const id = team.str(RELAY_KEY);
-      if ((await persistentState(id)) !== "missing") {
-        if (!relayNamed) {
-          relayNamed = true;
-          await bb.sdk.threads.update({ threadId: id as string, title: "bbot" }).catch(() => undefined);
-        }
-        return id as string;
-      }
+      if ((await persistentState(id)) !== "missing") return id as string;
       await ensureDefaults();
       const { threadId } = await spawnPersistent({
         title: "bbot",
@@ -744,6 +772,7 @@ export default async function plugin(bb: BbPluginApi) {
       await ensureDefaults();
       const { threadId, harnessNote } = await spawnPersistent({
         title: "chief",
+        replaces: chiefThreadId,
         chain: [team.roleHarness("chief"), team.roleHarness("user-facing")],
         metadata: { role: "chief" },
         pinned: true,
@@ -780,6 +809,7 @@ export default async function plugin(bb: BbPluginApi) {
       await ensureDefaults();
       const { threadId, harnessNote } = await spawnPersistent({
         title: `@${h}`,
+        replaces: spec.deskThreadId,
         chain: [spec.harness, team.roleHarness("desks"), team.roleHarness("user-facing")],
         metadata: { role: "agent", handle: h },
         pinned: false,
@@ -879,21 +909,6 @@ export default async function plugin(bb: BbPluginApi) {
       );
     }
     return parts.join(" ");
-  }
-
-  /** One time: migrate legacy default lead thread titles to hyphenated lead names without touching user-edited titles. */
-  async function migrateLeadNames() {
-    if (team.flag("leadNamesMigrated")) return;
-    const legacyDefaults: [string, string][] = /* @site legacyLeadDefaults */ [];
-    for (const goal of team.goals()) {
-      if (!goal.leadThreadId) continue;
-      const live = await persistentState(goal.leadThreadId);
-      if (live === "missing" || live.title === goal.leadTitle) continue;
-      const previousDefault = (live.title === goal.text && live.title !== goal.title) ||
-        legacyDefaults.some(([lead, old]) => goal.leadTitle === lead && live.title === old);
-      if (previousDefault) await bb.sdk.threads.update({ threadId: goal.leadThreadId, title: goal.leadTitle });
-    }
-    team.setFlag("leadNamesMigrated", true);
   }
 
   function explicitLeadTitle(text?: string) {
@@ -1043,20 +1058,15 @@ export default async function plugin(bb: BbPluginApi) {
     return ids;
   }
 
-  async function existingTeamSectionId(): Promise<string | null> {
-    const saved = team.str(SECTION_KEY) ?? (await bb.storage.kv.get<string>(SECTION_KEY));
-    if (saved) return saved;
-    try {
-      const sections = await bb.sdk.threadSections.list();
-      const found = sections.find((s) => s.name === BRAND_NAME)
-        ?? sections.find((s) => s.name === "bbot" || s.name === "BBot")
-        ?? sections.find((s) => s.name === "Agent team");
-      if (found) team.setStr(SECTION_KEY, found.id);
-      return found?.id ?? null;
-    } catch {
-      return null;
-    }
-  }
+  type UnreadCandidate = {
+    id: string;
+    lastReadAt: number | null;
+    latestAttentionAt: number;
+    sectionId?: string | null;
+    parentThreadId?: string | null;
+    archivedAt?: number | null;
+    deletedAt?: number | null;
+  };
 
   async function isTeamSectionThread(
     thread: { id: string; sectionId?: string | null; parentThreadId?: string | null },
@@ -1064,7 +1074,7 @@ export default async function plugin(bb: BbPluginApi) {
   ): Promise<boolean> {
     const hit = board.forThread(thread.id);
     const deskThreadIds = teamDeskThreadIds();
-    const teamSectionId = team.str(SECTION_KEY) ?? ((thread.sectionId != null || thread.parentThreadId != null) ? await existingTeamSectionId() : null);
+    const teamSectionId = team.str(SECTION_KEY) ?? ((thread.sectionId != null || thread.parentThreadId != null) ? await teamSection(false) : null);
     const base = {
       threadId: thread.id,
       sectionId: thread.sectionId ?? null,
@@ -1106,15 +1116,7 @@ export default async function plugin(bb: BbPluginApi) {
   }
 
   async function clearQuietTurnUnread(
-    thread: {
-      id: string;
-      lastReadAt: number | null;
-      latestAttentionAt: number;
-      sectionId?: string | null;
-      parentThreadId?: string | null;
-      archivedAt?: number | null;
-      deletedAt?: number | null;
-    },
+    thread: UnreadCandidate,
     knownThreads?: ReadonlyMap<string, { id: string; sectionId?: string | null; parentThreadId?: string | null }>,
   ): Promise<void> {
     const prevAttn = preTurnAttention.get(thread.id);
@@ -1151,16 +1153,7 @@ export default async function plugin(bb: BbPluginApi) {
 
   async function clearTeamSectionUnread(): Promise<void> {
     const pid = await projectId();
-    const secId = await existingTeamSectionId();
-    type UnreadCandidate = {
-      id: string;
-      lastReadAt: number | null;
-      latestAttentionAt: number;
-      sectionId?: string | null;
-      parentThreadId?: string | null;
-      archivedAt?: number | null;
-      deletedAt?: number | null;
-    };
+    const secId = await teamSection(false);
     const candidates = new Map<string, UnreadCandidate>();
     const addListed = async (args: Parameters<typeof bb.sdk.threads.list>[0]) => {
       if (typeof bb.sdk.threads.list !== "function") return;
@@ -1202,7 +1195,7 @@ export default async function plugin(bb: BbPluginApi) {
   }
 
   function markBriefed(threadId: string, rows: QuietTimelineRow[]) {
-    const anchor = currentLeadTurnAnchor(rows, quietLabels());
+    const anchor = currentLeadTurnAnchor(rows);
     if (!anchor.userRowId && !anchor.turnId) return false;
     team.markLeadBriefTurn(threadId, anchor.userRowId, anchor.turnId);
     changed();
@@ -1215,7 +1208,7 @@ export default async function plugin(bb: BbPluginApi) {
     if (res && Array.isArray(res.rows)) markBriefed(threadId, res.rows);
   }
 
-  function visibleReplies(threadId: string, rows: QuietTimelineRow[], keys: ReturnType<Team["leadBriefKeys"]>, labels: string[]) {
+  function visibleReplies(rows: QuietTimelineRow[], keys: ReturnType<Team["leadBriefKeys"]>, labels: string[]) {
     // A page can begin mid-turn. Never expose a hidden reply without its prompt.
     const first = rows.findIndex((r) => r.kind === "conversation" && r.role === "user");
     const complete = first < 0 ? [] : rows.slice(first);
@@ -1239,7 +1232,7 @@ export default async function plugin(bb: BbPluginApi) {
           if (!cutoff && !preview && !marked) {
             marked = markBriefed(id, rows);
           }
-          replies = visibleReplies(id, rows, keys, labels);
+          replies = visibleReplies(rows, keys, labels);
           if (!hasOlderPages || replies.length >= MAX_ITEMS) return replies;
           if (cutoff) {
             const firstPrompt = rows.find((r) => r.kind === "conversation" && r.role === "user");
@@ -1282,7 +1275,7 @@ export default async function plugin(bb: BbPluginApi) {
     const labels = quietLabels();
     const previous = scannedThrough.get(threadId);
     for await (const { rows, hasOlderPages } of leadTimeline(threadId)) {
-      const reply = visibleReplies(threadId, rows, keys, labels).at(-1);
+      const reply = visibleReplies(rows, keys, labels).at(-1);
       if (reply?.createdAt != null) team.recordLeadUpdate(threadId, reply.createdAt);
       else if (hasOlderPages && !rows.some((r) => r.id === previous || (r.createdAt ?? Infinity) < since)) continue;
       if (rows.length) scannedThrough.set(threadId, rows[rows.length - 1].id);
@@ -1525,9 +1518,9 @@ export default async function plugin(bb: BbPluginApi) {
     },
   });
 
-  function mailboxForTask(taskId: string | null): string {
-    const goalId = taskId ? board.get(taskId)?.goalId : null;
-    return goalId != null && team.goalTakesMessages(team.goalById(goalId)) ? goalRecipient(goalId) : "chief";
+  function mailboxForTask(taskId: string | null, picture?: { tasks: Task[]; goals: Goal[] }): string {
+    const goalId = taskId ? (picture?.tasks.find((t) => t.id === taskId) ?? board.get(taskId))?.goalId : null;
+    return goalId != null && team.goalTakesMessages(picture?.goals.find((g) => g.id === goalId) ?? team.goalById(goalId)) ? goalRecipient(goalId) : "chief";
   }
 
   // ------------------------------------------------------------ mailboxes
@@ -1538,6 +1531,17 @@ export default async function plugin(bb: BbPluginApi) {
   let lastCriticFlushAt = 0;
   const CRITIC_URGENT_MS = Number(process.env.BB_TEAM_CRITIC_URGENT_MS ?? 2 * 60_000);
   const CRITIC_BATCH_MS = Number(process.env.BB_TEAM_CRITIC_BATCH_MS ?? 10 * 60_000);
+  // The status picture and the sender must agree on when a queued line can start a turn.
+  function mailboxSchedule(recipient: string, peek: ReturnType<typeof team.inboxPeek>, now: number, force: boolean) {
+    const age = now - (peek.oldest ?? now);
+    if (recipient === CRITIC) {
+      const urgentAt = lastCriticFlushAt > 0 ? lastCriticFlushAt + CRITIC_URGENT_MS : 0;
+      return { due: force || (peek.urgent > 0 ? now >= urgentAt : age >= CRITIC_BATCH_MS), urgentAt };
+    }
+    const [quiet, most] = recipient.startsWith("goal:") || recipient === "writer"
+      ? [GOAL_INBOX_QUIET_MS, GOAL_INBOX_MAX_MS] : [45_000, 180_000];
+    return { due: force || peek.urgent > 0 || now - (peek.newest ?? now) >= quiet || age >= most, urgentAt: Infinity };
+  }
   /**
    * Batch queued lines into one digest per recipient: 15 min quiet / 30 min max
    * for goal leads and @writer, urgent at most every 2 min / routine 10 min for @critic,
@@ -1556,21 +1560,7 @@ export default async function plugin(bb: BbPluginApi) {
         const peek = team.inboxPeek(recipient);
         if (peek.count === 0) return;
         const now = Date.now();
-        if (recipient === CRITIC) {
-          if (!force) {
-            if (peek.urgent > 0) {
-              if (lastCriticFlushAt > 0 && now - lastCriticFlushAt < CRITIC_URGENT_MS) return;
-            } else if (now - (peek.oldest ?? now) < CRITIC_BATCH_MS) {
-              return;
-            }
-          }
-        } else {
-          const [quiet, most] =
-            recipient.startsWith("goal:") || recipient === "writer"
-              ? [GOAL_INBOX_QUIET_MS, GOAL_INBOX_MAX_MS]
-              : [45_000, 180_000];
-          if (!force && !peek.urgent && now - (peek.newest ?? now) < quiet && now - (peek.oldest ?? now) < most) return;
-        }
+        if (!mailboxSchedule(recipient, peek, now, force).due) return;
         let threadId: string;
         if (recipient === "chief") {
           threadId = await ensureChief();
@@ -2266,8 +2256,20 @@ export default async function plugin(bb: BbPluginApi) {
     if (replySeq === undefined) {
       contextualApprovalError("Record the latest user reply to the registered question with --reply.");
     }
-    return recordContextualApproval(threadId, approval, decision, quote ?? "", replySeq, prior, standing,
+    const save = await recordContextualApproval(threadId, approval, decision, quote ?? "", replySeq, prior, standing,
       `${standingFlagText(options)}${threadFlag(approval, threadId)}`.trim());
+    return () => {
+      // The user may have withdrawn the cited or earlier approval while the messages were read.
+      standingRequest(approval, threadId, options);
+      const earlier = priorApproval(approval, options.from, threadId);
+      save();
+      if (earlier?.status === "pending") withdrawPendingApproval(earlier.id, `Superseded by A-${id}: the user changed the plan.`);
+      if (earlier?.status === "granted") {
+        db.prepare("INSERT OR IGNORE INTO approval_ends VALUES (?, ?, ?)").run(earlier.id, Date.now(), id);
+        const watch = watches.byApproval(earlier.id);
+        if (watch) watches.stop(watch.id);
+      }
+    };
   }
 
   function standingFlagText(options: StandingOptions): string {
@@ -2456,11 +2458,20 @@ export default async function plugin(bb: BbPluginApi) {
     }
     const note = `Administrative closure: ${reason} No user decision recorded.`;
     const approval = team.decideApproval(id, "withdrawn", "administrative closure", note);
-    const watch = watches.list({ includeFinished: true }).find((entry) => entry.approvalId === id && entry.phase === "pending");
+    const watch = watches.byApproval(id);
     if (watch) watches.stop(watch.id);
     team.feedLog("system", "approval", `A-${id} withdrawn. ${note}`, approval.taskId);
     team.syncGoalCapacity();
     return approval;
+  }
+
+  /** A shell check outside the read-only allowlist runs only while the user's grant for exactly that check stands. */
+  function watchAuthorized(w: Watch): boolean {
+    if (w.kind !== "command") return true;
+    // The user's own checks and allowlisted ones never had a proposal.
+    if (w.approvalId === null) return !db.prepare("SELECT 1 FROM pause_reviews WHERE watch_id = ?").get(w.id);
+    return team.liveGrant(w.approvalId) &&
+      team.approval(w.approvalId).action === `Run a shell check every ${minutes(w.intervalSec * 1000)} until done: ${w.target}`;
   }
 
   /** Message whoever asked for an approval now; fall back to its owner's mailbox. */
@@ -2481,49 +2492,55 @@ export default async function plugin(bb: BbPluginApi) {
     }
   }
 
-  async function decideApproval(id: number, decision: "granted" | "denied" | "withdrawn", by: string, note: string | null, evidence?: () => void): Promise<Approval> {
+  /** Record a decision and return its messages unsent, so every grant under a withdrawn standing approval ends before the first message. */
+  function recordDecision(id: number, decision: ApprovalDecision, by: string, note: string | null, evidence?: () => void) {
     const before = team.approval(id);
     const job = before.taskId ? board.get(before.taskId) : null;
     if (decision === "granted" && job && (job.status === "done" || job.status === "cancelled"))
       throw new Error(`A-${id}'s job ${job.id} is ${STATUS_LABEL[job.status]}; it cannot be granted.`);
-    const a = db.transaction(() => {
+    const { a, watch } = db.transaction(() => {
       evidence?.();
-      return team.decideApproval(id, decision, by, note);
+      const a = team.decideApproval(id, decision, by, note);
+      return { a, watch: decision === "withdrawn" ? null : watches.resolvePending(id, decision === "granted") };
     })();
     team.syncGoalCapacity();
     if (decision === "withdrawn") {
       // Revoking a grant: stop an approved command watcher, tell the requester.
-      const w = watches.list({ includeFinished: true }).find((x) => x.approvalId === id && (x.phase === "watching" || x.phase === "pending"));
+      const w = watches.byApproval(id);
       if (w) watches.stop(w.id);
       team.feedLog(by, "approval", `A-${id} REVOKED (was ${before.status})${note ? `: ${note}` : ""}`, a.taskId);
       if (criticOn()) {
         team.inboxPush(a.taskId, `APPROVAL A-${id} REVOKED by ${by}${a.taskId ? ` (${a.taskId})` : ""}: ${clipMiddle(a.action, 350)}${note ? ` (${clipMiddle(note, 200)})` : ""}`, CRITIC, true);
       }
-      await deliverToRequester(a, `[approval A-${id} REVOKED] ${a.action}${note ? `\nNote: ${note}` : ""}
-${team.tpl("Approval revoked")}`);
-      changed();
-      return a;
+      return { a, send: () => deliverToRequester(a, `[approval A-${id} REVOKED] ${a.action}${note ? `\nNote: ${note}` : ""}
+${team.tpl("Approval revoked")}`) };
     }
     team.feedLog(by, "approval", `A-${id} ${decision}${note ? `: ${note}` : ""}`, a.taskId);
     if (criticOn()) {
       team.inboxPush(a.taskId, `APPROVAL A-${id} ${decision.toUpperCase()} by ${by}${a.taskId ? ` (${a.taskId})` : ""}: ${clipMiddle(a.action, 350)}${note ? ` (${clipMiddle(note, 200)})` : ""}`, CRITIC, true);
     }
-    const watch = watches.resolvePending(id, decision === "granted");
-    if (watch && decision === "granted") void watches.check(watch.id);
-    await deliverToRequester(
-      a,
-      `[approval A-${id} ${decision.toUpperCase()}] ${a.action}${note ? `\nNote: ${note}` : ""}\n${
-        watch
-          ? decision === "granted"
-            ? `Watcher ${watch.id} is running; you will be woken by its changes.`
-            : `Watcher ${watch.id} will not run. ${team.tpl("Watcher denied")}`
-          : decision === "granted"
-            ? team.tpl("Approval granted")
-            : team.tpl("Approval denied")
-      }`,
-    );
-    if (a.taskId) await board.recheckIdle(a.taskId);
+    return { a, send: async () => {
+      if (watch && decision === "granted") void watches.check(watch.id);
+      await deliverToRequester(
+        a,
+        `[approval A-${id} ${decision.toUpperCase()}] ${a.action}${note ? `\nNote: ${note}` : ""}\n${
+          watch
+            ? decision === "granted"
+              ? `Watcher ${watch.id} is running; you will be woken by its changes.`
+              : `Watcher ${watch.id} will not run. ${team.tpl("Watcher denied")}`
+            : decision === "granted"
+              ? team.tpl("Approval granted")
+              : team.tpl("Approval denied")
+        }`,
+      );
+      if (a.taskId) await board.recheckIdle(a.taskId);
+    } };
+  }
+
+  async function decideApproval(...decision: Parameters<typeof recordDecision>): Promise<Approval> {
+    const { a, send } = recordDecision(...decision);
     changed();
+    await send();
     return a;
   }
 
@@ -2570,23 +2587,20 @@ ${team.tpl("Approval revoked")}`);
     // A role file that vanishes mid-install keeps its last loaded text rather
     // than turning into a "not installed" warning in live instructions.
     if (skills && team.skills?.dir === dir) {
+      const prev = team.skills;
       const kept: string[] = [];
-      if (!skills.userFacing && team.skills.userFacing) {
-        skills.userFacing = team.skills.userFacing;
-        skills.userFacingPath = team.skills.userFacingPath;
-        skills.hashes["agent-team/user-facing"] = team.skills.hashes["agent-team/user-facing"] as string;
-        kept.push("agent-team/references/user-facing.md");
-      }
-      if (!skills.lead && team.skills.lead) {
-        skills.lead = team.skills.lead;
-        skills.hashes["team-goal-lead"] = team.skills.hashes["team-goal-lead"] as string;
-        kept.push("team-goal-lead");
-      }
-      if (!skills.chief && team.skills.chief) {
-        skills.chief = team.skills.chief;
-        skills.hashes["team-chief-of-staff"] = team.skills.hashes["team-chief-of-staff"] as string;
-        kept.push("team-chief-of-staff");
-      }
+      const preserve = (missing: boolean, hasPrev: boolean, hashKey: string, label: string, copy: () => void) => {
+        if (!missing || !hasPrev) return;
+        copy();
+        skills.hashes[hashKey] = prev.hashes[hashKey] as string;
+        kept.push(label);
+      };
+      preserve(!skills.userFacing, !!prev.userFacing, "agent-team/user-facing", "agent-team/references/user-facing.md", () => {
+        skills.userFacing = prev.userFacing;
+        skills.userFacingPath = prev.userFacingPath;
+      });
+      preserve(!skills.lead, !!prev.lead, "team-goal-lead", "team-goal-lead", () => { skills.lead = prev.lead; });
+      preserve(!skills.chief, !!prev.chief, "team-chief-of-staff", "team-chief-of-staff", () => { skills.chief = prev.chief; });
       if (kept.length) bb.log.warn(`Could not read ${kept.join(", ")} in ${dir}. Keeping the loaded text.`);
     }
     if (!skills || (!skills.operatingModel && skills.members.length === 0)) {
@@ -2655,25 +2669,19 @@ ${team.tpl("Approval revoked")}`);
       for (const sk of changedSkills.filter((k) => criticWatchedSkills.has(k)))
         team.inboxPush(null, `SKILL CHANGED: ${sk}. ${team.tpl("Skill changed", { repo: skillsRepoPath(), skill: sk })}`, CRITIC);
       const userFacingChanged = changedSkills.includes("agent-team/user-facing") && skills.userFacingPath;
-      if ((changedSkills.includes("team-chief-of-staff") && skills.chief) || userFacingChanged) {
-        const path = [changedSkills.includes("team-chief-of-staff") ? skills.chief?.path : null, userFacingChanged ? skills.userFacingPath : null].filter(Boolean).join(" and ");
+      const queueRoleWithUserFacing = (key: string, rolePath: string | undefined, ids: (string | null | undefined)[]) => {
+        const roleChanged = changedSkills.includes(key) && rolePath;
+        if (!roleChanged && !userFacingChanged) return;
+        const path = [roleChanged ? rolePath : null, userFacingChanged ? skills.userFacingPath : null].filter(Boolean).join(" and ");
         const dedupKey = [
-          changedSkills.includes("team-chief-of-staff") ? `team-chief-of-staff:${skills.hashes["team-chief-of-staff"] ?? ""}` : null,
+          roleChanged ? `${key}:${skills.hashes[key] ?? ""}` : null,
           userFacingChanged ? `agent-team/user-facing:${skills.hashes["agent-team/user-facing"] ?? ""}` : null,
         ].filter(Boolean).join("|");
-        queue(chiefThreadId, team.tpl("Role changed", { path }), `skill:${dedupKey}`);
-      }
+        for (const id of ids) queue(id, team.tpl("Role changed", { path }), `skill:${dedupKey}`);
+      };
+      queueRoleWithUserFacing("team-chief-of-staff", skills.chief?.path, [chiefThreadId]);
       // Goal leads run on team-goal-lead and the user-facing guide.
-      if ((changedSkills.includes("team-goal-lead") && skills.lead) || userFacingChanged) {
-        const path = [changedSkills.includes("team-goal-lead") ? skills.lead?.path : null, userFacingChanged ? skills.userFacingPath : null].filter(Boolean).join(" and ");
-        const dedupKey = [
-          changedSkills.includes("team-goal-lead") ? `team-goal-lead:${skills.hashes["team-goal-lead"] ?? ""}` : null,
-          userFacingChanged ? `agent-team/user-facing:${skills.hashes["agent-team/user-facing"] ?? ""}` : null,
-        ].filter(Boolean).join("|");
-        for (const goal of team.goals(true)) {
-          if (team.goalTakesMessages(goal)) queue(goal.leadThreadId, team.tpl("Role changed", { path }), `skill:${dedupKey}`);
-        }
-      }
+      queueRoleWithUserFacing("team-goal-lead", skills.lead?.path, team.goals(true).filter((g) => team.goalTakesMessages(g)).map((g) => g.leadThreadId));
       // Defer skill change notices to each live thread's next natural wake (deduplicated per skill content hash).
       let queuedCount = 0;
       for (const [id, items] of perThread) {
@@ -2698,15 +2706,16 @@ ${team.tpl("Approval revoked")}`);
 
   // ------------------------------------------------------------ flow map
   // The dashboard's flow map scans weeks of board history and the user's messages in
-  // BB's prompt history. Build it at most once per FLOW_MAP_TTL_MS per window and share one
-  // build between concurrent callers, so board changes and open tabs never trigger a recompute.
+  // BB's prompt history. Share each build for FLOW_MAP_TTL_MS unless goal names change.
   // Prompt history comes only through BB's API (src/flow-history.ts): opening bb.db from the
   // plugin can exhaust the server process.
-  const flowMapCache = new Map<number, { at: number; value: Promise<FlowMap> }>();
-  function flowMap(windowHours: number | undefined): Promise<FlowMap> {
+  const flowMapCache = new Map<number, { at: number; names: string; value: Promise<FlowMap> }>();
+  async function flowMap(windowHours: number | undefined): Promise<FlowMap> {
+    const titles = await openGoalTitles();
+    const names = JSON.stringify([...titles]);
     const key = flowWindows(windowHours, 0).windowHours;
     const hit = flowMapCache.get(key);
-    if (hit && Date.now() - hit.at < FLOW_MAP_TTL_MS) return hit.value;
+    if (hit?.names === names && Date.now() - hit.at < FLOW_MAP_TTL_MS) return hit.value;
     const value = (async () => {
       const now = Date.now();
       const { prevWindowStart } = flowWindows(key, now);
@@ -2718,9 +2727,9 @@ ${team.tpl("Approval revoked")}`);
           bb.log.warn(e),
         ),
       ]);
-      return buildFlowMap(db, { now, windowHours: key, providers: p.list, activeAutomations, history });
+      return buildFlowMap(db, { now, titles, windowHours: key, providers: p.list, activeAutomations, history });
     })();
-    flowMapCache.set(key, { at: Date.now(), value });
+    flowMapCache.set(key, { at: Date.now(), names, value });
     // A failed build is not kept, so the next call tries again.
     value.catch(() => {
       if (flowMapCache.get(key)?.value === value) flowMapCache.delete(key);
@@ -2730,13 +2739,19 @@ ${team.tpl("Approval revoked")}`);
 
   // ------------------------------------------------------------ lifecycle
 
+  /** Conversations whose turns show on a row: the Chief, leads, desks (they check and answer), workers and reviewers. */
+  const showsOnRow = (id: string) => frontThread(id) || team.handleForDesk(id) !== null || board.forThread(id) !== null;
   bb.events.on("thread.active", ({ thread }) => {
     if (health.isProbeThread(thread.id)) return;
+    if (!older(thread)) {
+      observeTurn(thread, "active");
+      turnEndedAt.delete(thread.id);
+    }
     if (leadTakesTraffic(thread.id)) {
       preTurnAttention.set(thread.id, thread.latestAttentionAt);
       changed();
-    } else if (frontThread(thread.id)) {
-      // A mid-turn Chief or lead reads "running" (src/ui/attention-words.ts turnState): refresh the picture.
+    } else if (showsOnRow(thread.id)) {
+      // A conversation mid-turn makes its row read "running" (src/activity.ts): refresh the picture.
       changed();
     }
     return board.onThreadActive(thread.id);
@@ -2746,25 +2761,19 @@ ${team.tpl("Approval revoked")}`);
     changed();
     return refreshApprovalAnswers(thread.id);
   });
-  // Remember committed prompts in case a live lookup temporarily fails.
-  const jobPrompts = new Set<string>();
-  async function hasJobPrompt(threadId: string): Promise<boolean> {
-    // BB emits interaction.pending but no answer event. Check even after a
-    // reload and while the same turn continues after an answer.
-    try {
-      const prompts = await bb.sdk.threads.interactions.list({ threadId });
-      if (prompts.length) jobPrompts.add(threadId);
-      else jobPrompts.delete(threadId);
-    } catch {
-      // Keep the last known answer until the next refresh or end of turn.
-    }
-    return jobPrompts.has(threadId);
-  }
   bb.events.on("thread.idle", async ({ thread, lastAssistantText }) => {
-    jobPrompts.delete(thread.id);
     if (health.onIdle(thread.id, lastAssistantText)) return;
-    // The turn ended: the Chief's or lead's word goes back to its task-based state.
-    if (frontThread(thread.id)) changed();
+    const ended = observeTurn(thread, "idle")?.status === "idle";
+    // The turn ended: refresh its row now, before the slower follow-up below, and again when the
+    // grace ends (see attention()).
+    // It counts from the turn's own end, so a late or repeated report starts no new grace.
+    if (showsOnRow(thread.id)) {
+      // A later read can confirm idle before the event arrives. Keep the latest actual end.
+      if (ended && thread.updatedAt >= (turnEndedAt.get(thread.id) ?? 0)) {
+        markRecent(turnEndedAt, thread.id, Math.min(Date.now(), thread.updatedAt));
+      }
+      changed();
+    }
     if (lastAssistantText?.trim() && frontThread(thread.id)) {
       await markApprovalShown(thread.id, lastAssistantText).catch(e => bb.log.warn(`approval question visibility: ${String(e)}`));
     }
@@ -2791,8 +2800,12 @@ ${team.tpl("Approval revoked")}`);
     if (h || leadTakesTraffic(thread.id)) changed();
   });
   bb.events.on("thread.failed", async ({ thread, error }) => {
-    jobPrompts.delete(thread.id);
     if (health.onFailed(thread.id, error)) return;
+    if (!older(thread)) {
+      observeTurn(thread, "error");
+      turnEndedAt.delete(thread.id);
+    }
+    if (showsOnRow(thread.id)) changed();
     // A job whose turn failed with a setup-type error gets one check of its profile.
     const failedOn = board.harnessOfThread(thread.id);
     if (failedOn) void health.suspect(failedOn, typeof error === "string" ? error : String(error ?? ""))?.catch((e) => bb.log.warn(`health check ${failedOn}: ${String(e)}`));
@@ -2805,12 +2818,16 @@ ${team.tpl("Approval revoked")}`);
   // once, a deleted one is recreated. (A harness switch replaces a desk with a
   // new thread first, so its old thread is no longer a desk when archived.)
   bb.events.on("thread.archived", async ({ thread }) => {
-    jobPrompts.delete(thread.id);
+    if (!older(thread)) {
+      lastLive.set(thread.id, null);
+      lastDrains.delete(thread.id);
+    }
     preTurnAttention.delete(thread.id);
     const deskOf = team.handleForDesk(thread.id);
     const goal = team.goalForThread(thread.id);
     if (thread.id === chiefThreadId || goal?.status === "open" || (deskOf && team.get(deskOf)?.enabled)) {
       await bb.sdk.threads.unarchive({ threadId: thread.id }).catch((e) => bb.log.warn(`unarchive ${thread.id}: ${String(e)}`));
+      if (lastLive.get(thread.id) === null) lastLive.delete(thread.id);
       changed();
       return;
     }
@@ -2818,7 +2835,10 @@ ${team.tpl("Approval revoked")}`);
     return board.onThreadGone(thread.id, "archived");
   });
   bb.events.on("thread.deleted", async ({ thread }) => {
-    jobPrompts.delete(thread.id);
+    // A read receipt cannot bring a deleted conversation back.
+    lastLive.set(thread.id, null);
+    lastDrains.delete(thread.id);
+    turnEndedAt.delete(thread.id);
     preTurnAttention.delete(thread.id);
     team.clearPendingThreadUpdates(thread.id, true);
     const h = team.handleForDesk(thread.id);
@@ -2851,7 +2871,6 @@ ${team.tpl("Approval revoked")}`);
     const who = goal ? `O-${goal.id} lead` : thread.id === chiefThreadId ? "Chief" : desk ? `@${desk} desk` : null;
     if (who) {
       const msg = `${who} is blocked on a provider permission prompt (${clip(detail, 240)}). Approve or unblock it so queued work and updates do not stall.`;
-      notice(`${goal?.leadTitle ?? who} needs approval`, "Open the thread to respond.", null);
       team.feedLog("system", "question", msg, null, desk ?? null);
       if (criticOn() && desk !== CRITIC) {
         team.inboxPush(null, msg, CRITIC, true);
@@ -2863,8 +2882,8 @@ ${team.tpl("Approval revoked")}`);
       changed();
     }
     if (!who && board.forThread(thread.id)) {
-      jobPrompts.add(thread.id);
-      changed(); // Also refresh reviews after delivery, when the board job is done.
+      observeTurn(thread, thread.status);
+      changed();
     }
     return board.onInteractionPending(thread.id, detail);
   });
@@ -2875,9 +2894,6 @@ ${team.tpl("Approval revoked")}`);
       if (!signal.aborted) await moveStaleJobs().catch((e) => bb.log.warn(`move jobs: ${String(e)}`));
       if (!signal.aborted) await board.reconcile().catch((e) => bb.log.warn(`reconcile: ${String(e)}`));
       if (!signal.aborted) bb.log.info(await syncSkills(true).catch((e) => `skills: ${String(e)}`));
-      if (!signal.aborted) await migrateNames().catch((e) => bb.log.warn(`rename: ${String(e)}`));
-      if (!signal.aborted) await shortenTitles().catch((e) => bb.log.warn(`titles: ${String(e)}`));
-      if (!signal.aborted) await migrateLeadNames().catch((e) => bb.log.warn(`lead names: ${String(e)}`));
       if (!signal.aborted) await openAllDesks();
       if (!signal.aborted) await openGoalThreads();
       if (!signal.aborted) await clearTeamSectionUnread().catch((e) => bb.log.warn(`clear team section unread: ${String(e)}`));
@@ -2894,7 +2910,7 @@ ${team.tpl("Approval revoked")}`);
         if (tick % 2 === 1) await syncSkills(true).catch((e) => bb.log.warn(`skills: ${String(e)}`));
         if (tick % 60 === 20) criticSweep();
         tick++;
-        await abortableSleep(60_000, signal);
+        await abortableSleep(DISPATCH_EVERY_MS, signal);
       }
     },
   });
@@ -2915,11 +2931,22 @@ ${team.tpl("Approval revoked")}`);
 
   bb.background.service("watcher", {
     async start(signal) {
+      // Older versions could attach a watch after the job's final close.
+      for (const { id, status } of watches.closedJobs()) watches.stopForTask(id, `Job ${STATUS_LABEL[status]}`);
       while (!signal.aborted) {
         const due = watches.dueIds();
         await Promise.all(due.map((id) => watches.check(id, signal).catch((e) => bb.log.warn(`watch ${id}: ${String(e)}`))));
         await watches.sweepOverdue().catch((e) => bb.log.warn(`overdue sweep: ${String(e)}`));
-        await abortableSleep(30_000, signal);
+        await abortableSleep(5_000, signal);
+      }
+    },
+  });
+  // Ends a watch for files in the workspace about a second after the last one appears.
+  bb.background.service("local-file-watcher", {
+    async start(signal) {
+      while (!signal.aborted) {
+        await Promise.all((await watches.localFilesReady()).map((id) => watches.check(id, signal).catch((e) => bb.log.warn(`watch ${id}: ${String(e)}`))));
+        await abortableSleep(1_000, signal);
       }
     },
   });
@@ -2934,41 +2961,6 @@ ${team.tpl("Approval revoked")}`);
       }
     },
   });
-
-  /** One time: shorten sidebar titles of desks (@handle) and open job threads (their task name). */
-  async function shortenTitles() {
-    if (team.flag("shortTitles")) return;
-    for (const s of team.list())
-      if (s.deskThreadId) await bb.sdk.threads.update({ threadId: s.deskThreadId, title: `@${s.handle}` }).catch(() => undefined);
-    for (const t of board.list({ status: ["backlog", "ready", "running", "needs_you", "review"] })) {
-      const base = t.kind === "goal" && t.goalId !== null ? team.goalById(t.goalId).leadTitle : t.id;
-      const workerTitle = t.kind === "goal" && t.goalId !== null ? base : t.kind === "goal" ? `lead · ${base}` : base;
-      const reviewTitle = `review · ${base}`;
-      if (t.threadId && findInternalIds(workerTitle).length === 0) await bb.sdk.threads.update({ threadId: t.threadId, title: workerTitle }).catch(() => undefined);
-      if (t.reviewerThreadId && findInternalIds(reviewTitle).length === 0) await bb.sdk.threads.update({ threadId: t.reviewerThreadId, title: reviewTitle }).catch(() => undefined);
-    }
-    team.setFlag("shortTitles", true);
-  }
-
-  /** One time: give legacy T-n / G-n tasks readable names and tell working agents the mapping. */
-  async function migrateNames() {
-    if (team.flag("namesMigrated")) return;
-    const legacy = board.list({ includeArchived: true }).filter((t) => /^[TG]-\d+$/.test(t.id));
-    const moved: string[] = [];
-    for (const t of legacy) {
-      try {
-        const n = await board.rename(t.id, nameFromTitle(t.title), "system");
-        if (t.status !== "done" && t.status !== "cancelled") moved.push(`${t.id} → ${n.id}`);
-      } catch (e) {
-        // A task busy starting keeps its old id this time; the next load renames it.
-        bb.log.warn(`rename ${t.id}: ${String(e)}`);
-        return;
-      }
-    }
-    team.setFlag("namesMigrated", true);
-    if (moved.length)
-      await broadcast(`Tasks now have readable names instead of numbers; old ids still work. Use the new names from now on: ${moved.join(", ")}.`, "system");
-  }
 
   async function openAllDesks() {
     for (const s of team.list().filter((x) => x.enabled && x.handle !== "reviewer")) await ensureDesk(s.handle).catch((e) => bb.log.warn(`open @${s.handle}: ${String(e)}`));
@@ -3005,61 +2997,6 @@ ${team.tpl("Approval revoked")}`);
   });
 
   // ------------------------------------------------------------ views
-
-  async function agentCard(handle: string | null, tasks: Task[], activity: ReturnType<Team["feed"]>): Promise<AgentCard> {
-    const spec = handle ? team.require(handle) : null;
-    const threadId = spec ? spec.deskThreadId : chiefThreadId;
-    const live = threadId ? await board.threadState(threadId) : null;
-    const jobs = spec
-      ? tasks.filter((t) => t.assignee === spec.handle && t.status !== "done" && t.status !== "cancelled")
-          .map((t) => ({ id: t.id, title: t.title, status: t.status }))
-      : [];
-    const feed = activity.find((f) => (spec ? f.handle === spec.handle : f.actor.startsWith("chief")));
-    const approvals = team
-      .approvals(false)
-      .filter((a) => (spec ? a.requester === `@${spec.handle}` || (a.taskId !== null && board.get(a.taskId)?.assignee === spec.handle) : true));
-    const harness = spec ? spec.harness : team.roleHarness("chief");
-    const effectiveHarness = spec ? team.effectiveDeskHarness(spec) : team.effectiveChiefHarness();
-    return {
-      handle: spec?.handle ?? "chief",
-      name: spec?.name ?? "Chief",
-      mission: spec?.mission ?? "Your single point of contact: routes requests, runs the team, brings you only results and decisions.",
-      enabled: spec?.enabled ?? true,
-      harness,
-      harnessLabel: team.harnessLabel(effectiveHarness),
-      threadId: live && !live.archived ? (threadId as string) : null,
-      threadStatus: live && !live.archived ? live.status : null,
-      lastActiveAt: live?.updatedAt ?? null,
-      focus: feed ? clip(feed.text.replace(/\s+/g, " "), 200) : null,
-      jobs,
-      pendingApprovals: approvals.length,
-      memoryLines: spec?.memory.trim() ? spec.memory.trim().split("\n").length : 0,
-    };
-  }
-
-  async function agentsView(includeIdle: boolean): Promise<AgentRow[]> {
-    const pid = await projectId();
-    const threads = await bb.sdk.threads.list({ ...(pid ? { projectId: pid } : {}), archived: false, limit: 200 });
-    const rows: AgentRow[] = [];
-    for (const t of threads) {
-      if (!includeIdle && t.status !== "active" && t.status !== "starting" && t.status !== "error") continue;
-      const c = caller(t.id);
-      rows.push({
-        threadId: t.id,
-        title: t.title || t.titleFallback || t.id,
-        status: t.status,
-        providerId: t.providerId ?? null,
-        updatedAt: t.updatedAt,
-        createdAt: t.createdAt,
-        taskId: "task" in c ? c.task.id : null,
-        role: c.kind === "user" || c.kind === "automation" || c.kind === "agent" ? null : c.kind === "desk" ? `@${c.handle}` : c.kind,
-        queued: (t as { queuedMessageCount?: number }).queuedMessageCount ?? 0,
-        parentThreadId: t.parentThreadId ?? null,
-      });
-    }
-    const rank = (r: AgentRow) => (r.role === "chief" ? -2 : r.role?.startsWith("@") ? -1 : r.status === "active" || r.status === "starting" ? 0 : r.status === "error" ? 1 : 2);
-    return rows.sort((a, b) => rank(a) - rank(b) || b.updatedAt - a.updatedAt);
-  }
 
   function progressLine(g: ReturnType<Team["goalProgress"]>[number]) {
     const next = g.active ? `next due ${pt(g.nextDueAt)}` : "no update due: no running job except ones waiting on the user, or on user hold";
@@ -3183,12 +3120,6 @@ ${team.tpl("Team update")}${cont}`);
       { urgent, dedupKey: `rule:B-${id}:${updateTextHash(text)}` },
     );
     return { id, ...res };
-  }
-
-  async function retireSpecialist(handle: string) {
-    const s = team.get(handle);
-    if (!s) return;
-    // Desks are never closed; a disabled member simply gets no new work.
   }
 
   const FALLBACK_REASONING_LEVELS = new Set(["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "ultracode"]);
@@ -3479,15 +3410,17 @@ ${team.tpl("Team update")}${cont}`);
 
   // ---------------------------------------------------------------- attention
   // One picture of what needs the user, what runs and when it finishes, and what is stuck, for
-  // the sidebar status line, goal strips and the home card. Many panes ask at
+  // Tasks page and Dashboard. Many panes ask at
   // once after each change signal, so answers are shared for a moment.
   const ATTENTION_TTL_MS = 2_000;
+  /** Open pages ask every two seconds (VERSION_CHECK_MS); each round of them reads bb once. */
+  const LIVE_CHECK_MS = 1_500;
 
   /**
    * Reviewed questions shown to the user and not answered or closed since. Answered means recorded
    * by the Chief or lead (`bb bbot pause answered`), never inferred from a later user post.
    */
-  async function openDecisions(now: number, goalsByLead: Map<string, { status: string }>, openTaskIds: Set<string>) {
+  async function openDecisions(now: number, goalsByLead: Map<string, { status: string }>, openTaskIds: Set<string>, lookup: (id: string) => Promise<LiveThread | null | undefined>) {
     const shown = db.prepare(`SELECT id, thread_id, task_id, action, shown_at FROM pause_reviews
       WHERE kind = 'decision' AND shown_at IS NOT NULL AND answered_at IS NULL AND thread_id IS NOT NULL`)
       .all() as { id: number; thread_id: string; task_id: string | null; action: string; shown_at: number }[];
@@ -3502,12 +3435,13 @@ ${team.tpl("Team update")}${cont}`);
         open.push({ id: p.id, threadId: p.thread_id, taskId: p.task_id, text: p.action, shownAt: p.shown_at });
         return;
       }
-      const live = await board.threadState(p.thread_id);
-      if (!live || live.archived) {
+      const live = await lookup(p.thread_id);
+      if (live === null || live?.archived) {
         decisionState.set(p.id, { at: now, state: "closed" });
         return;
       }
-      decisionState.set(p.id, { at: now, state: "open" });
+      // Not known (undefined): the question stays, and is looked at again.
+      if (live) decisionState.set(p.id, { at: now, state: "open" });
       open.push({ id: p.id, threadId: p.thread_id, taskId: p.task_id, text: p.action, shownAt: p.shown_at });
     }));
     return open;
@@ -3515,22 +3449,64 @@ ${team.tpl("Team update")}${cont}`);
 
   // A review or the recording of a reply is team activity. Only a visible,
   // unanswered question in openDecisions/pendingApprovalQuestions needs the user.
-  function pendingSteps() {
-    const jobs = new Set<string>();
-    const threads = new Set<string>();
-    const rows = db.prepare(`SELECT task_id, thread_id FROM pause_reviews
-        WHERE verdict IS NULL OR wake IS NOT NULL
-      UNION ALL SELECT task_id, requester_thread_id FROM approvals WHERE status = 'pending'`)
-      .all() as { task_id: string | null; thread_id: string | null }[];
-    for (const row of rows) {
-      if (row.task_id) jobs.add(row.task_id);
-      if (row.thread_id) threads.add(row.thread_id);
-    }
-    return { jobs, threads };
+  function pendingSteps(recipientThread: (recipient: string) => string | null, picture: { tasks: Task[]; goals: Goal[] }): PendingStep[] {
+    // The critic checks an approval too, until the question is with the user.
+    const rows = db.prepare(`SELECT task_id AS jobId, thread_id AS threadId, CASE WHEN verdict IS NULL THEN 'check' ELSE 'result' END AS kind,
+        COALESCE(decided_at, created_at) AS at FROM pause_reviews WHERE verdict IS NULL OR wake IS NOT NULL
+      UNION ALL SELECT task_id, requester_thread_id, 'approval', created_at FROM approvals WHERE status = 'pending'
+      UNION ALL SELECT task_id, requester_thread_id, 'check', created_at FROM approvals a WHERE status = 'pending' AND ?
+        AND NOT EXISTS (SELECT 1 FROM approval_questions q WHERE q.approval_id = a.id AND q.shown_seq IS NOT NULL AND q.answered_seq IS NULL)`)
+      .all(criticOn() ? 1 : 0) as { jobId: string | null; threadId: string | null; kind: "check" | "result" | "approval"; at: number }[];
+    return rows.map(({ kind, ...row }) => ({
+      ...row,
+      handlerThreadId: kind === "check" ? recipientThread(CRITIC) : kind === "result" ? row.threadId : recipientThread(mailboxForTask(row.jobId, picture)),
+    }));
   }
 
-  async function computeAttention(): Promise<Attention> {
+  /** Who must answer each running job's open question (Board.asked records the name), and the jobs they opened since. */
+  function answerers(recipientThread: (recipient: string) => string | null, tasks: Task[]): Record<string, Answerer> {
+    const rows = db.prepare(`SELECT id, waiting_for AS who, waiting_since AS since FROM tasks WHERE status = 'running' AND kind = 'task' AND waiting_for IS NOT NULL`)
+      .all() as { id: string; who: string; since: number | null }[];
+    const opened = db.prepare(`SELECT id FROM tasks WHERE kind = 'task' AND status NOT IN ('done', 'cancelled') AND requester = ? AND created_at >= ? AND id <> ?`);
+    return Object.fromEntries(rows.map(({ id, who, since }) => {
+      const goal = /^O-(\d+)'s lead$/.exec(who)?.[1];
+      const jobId = who.startsWith("job ") ? who.slice(4) : null;
+      const handle = who.startsWith("@") ? who.slice(1) : null;
+      const thread = jobId ? (tasks.find((t) => t.id === jobId) ?? board.get(jobId))?.threadId
+        : recipientThread(goal ? goalRecipient(Number(goal)) : handle ?? "chief");
+      const requester = jobId ? `task:${jobId}` : goal ? goalRecipient(Number(goal)) : handle ? `@${handle}` : "chief";
+      const at = since ?? 0;
+      return [id, {
+        since: at,
+        threadIds: thread ? [thread] : [],
+        jobIds: (opened.all(requester, at, id) as { id: string }[]).map((r) => r.id),
+      }];
+    }));
+  }
+
+  /** Tries a read twice; undefined when it failed, which says nothing about the answer. */
+  const readTwice = async <T,>(read: () => Promise<T>): Promise<T | undefined> => {
+    const once = async () => read();
+    return once().catch(once).catch(() => undefined);
+  };
+  async function computeAttention() {
     const now = Date.now();
+    // Conversations with neither a good read nor a turn event yet, and queues never read.
+    const unknown: Unknown = { threads: new Set(), queues: new Set() };
+    let missed = false;
+    const pictured = new Set<string>();
+    const lookup = async (id: string) => {
+      pictured.add(id);
+      const before = lastLive.get(id);
+      const live = await readTwice(() => board.threadLookup(id));
+      if (live !== undefined) {
+        if (lastLive.get(id) === before) lastLive.delete(id); // nothing heard meanwhile: the read counts
+        return observe(id, live);
+      }
+      missed = true;
+      if (!lastLive.has(id)) unknown.threads.add(id);
+      return lastLive.get(id);
+    };
     await refreshApprovalAnswers();
     const shown = new Map(pendingApprovalQuestions().map((q) => [q.approval_id, q]));
     const approvals = team.approvals(false).flatMap((a) => {
@@ -3541,20 +3517,58 @@ ${team.tpl("Team update")}${cont}`);
     const goalsByLead = new Map(goals.filter((g) => g.leadThreadId).map((g) => [g.leadThreadId as string, g]));
     const threadStatus: Record<string, string | null> = {};
     const threadUpdatedAt: Record<string, number> = {};
-    const fronts = [chiefThreadId, ...goals.filter((g) => g.status === "open").map((g) => g.leadThreadId)].filter((x): x is string => !!x);
-    await Promise.all(fronts.map(async (id) => {
-      const live = await board.threadState(id);
+    // Attention never shows a pending harness move. Avoid resolving a profile for every worker.
+    const allTasks = board.list({ omitPendingHarness: true });
+    const members = team.list().map((s) => ({ handle: s.handle, threadId: s.deskThreadId, slots: s.maxParallel }));
+    const member = (handle: string | null) => handle ? members.find((m) => m.handle === normalizeHandle(handle)) : undefined;
+    const recipientThread = (recipient: string) => {
+      if (recipient === "chief") return chiefThreadId;
+      if (recipient.startsWith("goal:")) return goals.find((g) => g.id === Number(recipient.slice(5)))?.leadThreadId ?? null;
+      return member(recipient)?.threadId ?? null;
+    };
+    const openTasks = allTasks.filter((t) => t.status !== "done" && t.status !== "cancelled");
+    const criticThreadId = recipientThread(CRITIC);
+    const steps = pendingSteps(recipientThread, { tasks: allTasks, goals });
+    const replies = answerers(recipientThread, allTasks);
+    const startableSince = Object.fromEntries(board.startableSince(allTasks));
+    // An urgent line waiting out the critic's delivery gap is parked. A turn or a
+    // draining native queue still counts independently, even during the gap.
+    let mailboxChangeAt = Infinity;
+    const queuedThreadIds = new Set<string>();
+    for (const recipient of team.inboxRecipients()) {
+      const id = recipientThread(recipient);
+      if (!id || mailboxFailures.has(recipient)) continue;
+      const peek = team.inboxPeek(recipient);
+      if (!peek.urgent) continue;
+      const schedule = mailboxSchedule(recipient, peek, now, false);
+      if (schedule.due) queuedThreadIds.add(id);
+      else mailboxChangeAt = Math.min(mailboxChangeAt, schedule.urgentAt);
+    }
+    const queuedTurn = async (id: string, live: LiveThread | null | undefined) => {
+      if (live?.status !== "idle" || live.archived || !live.queuedMessages) return;
+      const read = await readTwice(() => board.queueDrains(id));
+      if (read !== undefined) lastDrains.set(id, { count: live.queuedMessages, drains: read });
+      else missed = true;
+      const last = lastDrains.get(id);
+      if (last?.count !== live.queuedMessages) unknown.queues.add(id);
+      else if (last.drains) queuedThreadIds.add(id);
+    };
+    const fronts = new Set([chiefThreadId, criticThreadId, ...goals.filter((g) => g.status === "open").map((g) => g.leadThreadId),
+      ...steps.map((s) => s.handlerThreadId), ...Object.values(replies).flatMap((r) => r.threadIds)].filter((x): x is string => !!x));
+    await Promise.all([...fronts].map(async (id) => {
+      const live = await lookup(id);
       threadStatus[id] = live && !live.archived ? live.status : null;
       if (live && !live.archived) threadUpdatedAt[id] = live.updatedAt;
+      await queuedTurn(id, live);
     }));
-    const allTasks = board.list({});
-    const openTasks = allTasks.filter((t) => t.status !== "done" && t.status !== "cancelled");
+    for (const g of goals) {
+      if (g.status !== "open" || !g.leadThreadId) continue;
+      const lead = lastLive.get(g.leadThreadId);
+      g.leadTitle = (lead && !lead.archived && lead.title) || g.title || g.leadTitle;
+    }
     const doneTasks = allTasks.filter(
       (t) => t.kind === "task" && t.status === "done" && t.finishedAt != null && now - t.finishedAt < 24 * 3600_000,
     );
-    const desks = team.list().flatMap((s) => s.deskThreadId ? [{ handle: s.handle, threadId: s.deskThreadId }] : []);
-    const excludedThreadIds = allTasks.filter((t) => t.kind === "task")
-      .flatMap((t) => [t.threadId, t.reviewerThreadId]).filter((x): x is string => !!x);
     // A review after delivery can still be running on a completed job.
     const reviews = allTasks.filter((t) => t.status === "review" ||
       (t.status === "done" && t.reviewMode === "after" && (t.reviewerThreadId || awaitingStart(t.attention))));
@@ -3564,84 +3578,125 @@ ${team.tpl("Team update")}${cont}`);
     await Promise.all([...workers, ...reviews].map(async (t) => {
       const threadId = t.status === "running" ? t.threadId : t.reviewerThreadId;
       if (!threadId) return;
-      const [live, pending] = await Promise.all([board.threadState(threadId), hasJobPrompt(threadId)]);
-      jobActivity[t.id] = { status: live?.status ?? null, at: live?.updatedAt ?? null, pending };
+      const live = await lookup(threadId);
+      await queuedTurn(threadId, live);
+      jobActivity[t.id] = { status: live?.status ?? null, at: live?.updatedAt ?? null };
     }));
-    // A dependency may be shared by several jobs. Estimate it once per picture.
-    const estimates = new Map<string, ReturnType<Eta["estimate"]>>();
-    const decisions = await openDecisions(now, goalsByLead, openTaskIds);
-    return buildAttention({
+    const decisions = await openDecisions(now, goalsByLead, openTaskIds, lookup);
+    const currentWatches = watches.list({ includeFinished: false });
+    const input: AttentionInput = {
       now,
       chiefThreadId,
+      criticThreadId,
+      turnEndedAt: Object.fromEntries(turnEndedAt),
+      jobChangedAt: Object.fromEntries(jobChangedAt),
       threadStatus,
       threadUpdatedAt,
       goals,
       progress: team.goalProgress(),
       tasks: openTasks,
       doneTasks,
-      desks,
       reviews: reviews.map((t) => ({ task: t, queued: !t.reviewerThreadId && awaitingStart(t.attention) })),
-      excludedThreadIds,
-      estimate: (t) => {
-        const cached = estimates.get(t.id);
-        if (cached) return cached;
-        const e = eta.estimate(t, now);
-        estimates.set(t.id, e);
-        return e;
-      },
-      watches: watches.list({ includeFinished: false }),
-      maxParallel: (assignee) => team.get(assignee)?.maxParallel ?? 2,
+      estimate: eta.forPicture(now, currentWatches),
+      watches: currentWatches,
+      maxParallel: (assignee) => member(assignee)?.slots ?? 2,
       jobActivity,
-      pendingSteps: pendingSteps(),
+      pendingSteps: steps,
+      queuedThreadIds: [...queuedThreadIds],
+      startableSince,
+      dispatcherBusy: board.passRunning(),
+      answerers: replies,
       approvals,
       decisions,
       concerns: team.concerns(),
-    });
+    };
+    return { value: buildPicture(input, unknown), changesAt: Math.min(nextChangeAt(input) ?? Infinity, mailboxChangeAt), missed, pictured };
   }
 
-  function attention(): Promise<Attention> {
-    if (attentionCache && Date.now() - attentionCache.at < ATTENTION_TTL_MS) return Promise.resolve(attentionCache.value);
-    const gen = attentionGen;
-    // Keyed by generation: a request after a change never joins a computation started before it.
-    return singleFlight(`attention:${gen}`, async () => {
-      const value = await computeAttention();
-      // A change during the computation makes this answer stale for the next caller.
-      if (gen === attentionGen) attentionCache = { at: Date.now(), value };
-      return value;
-    });
+  /**
+   * Finds a turn or queue change whose event never reached the plugin: one list call for all of the
+   * picture's conversations, shared by the open pages. A failed call says nothing; the next check asks again.
+   */
+  const checkLive = () => singleFlight("live-check", async () => {
+    const now = Date.now();
+    if (!picturedThreads.size || Math.abs(now - liveCheckedAt) < LIVE_CHECK_MS) return;
+    liveCheckedAt = now;
+    const threadIds = [...picturedThreads].slice(0, 200);
+    const listed = await bb.sdk.threads.list({ threadIds, includeHidden: true, limit: threadIds.length });
+    let moved = false;
+    const work = new Map<string, string>();
+    for (const t of listed) {
+      const last = lastLive.get(t.id);
+      if (last?.title !== undefined && last.title !== t.title && t.updatedAt >= last.updatedAt) moved = true;
+      if (last && t.status !== last.status && t.updatedAt >= last.updatedAt) {
+        moved = true;
+        // The same grace as the turn's own event, which may still be on its way.
+        if (t.status === "idle") markRecent(turnEndedAt, t.id, Math.min(now, t.updatedAt));
+      }
+      work.set(t.id, t.queuedWork);
+      if ((listedWork.get(t.id) ?? "none") !== t.queuedWork) moved = true;
+    }
+    listedWork = work;
+    if (moved) changed();
+  });
+
+  // Send time remaining, including on cache hits. The page clock can differ from
+  // ours. Only imminent changes need a fallback for a lost end-of-grace signal.
+  function servePicture(value: Attention, changesAt: number): Attention {
+    const left = changesAt - Date.now();
+    return left <= GRACE_MS ? { ...value, refreshInMs: Math.max(0, left) } : value;
   }
+
+  async function attention(): Promise<Attention> {
+    // Share each attempt, including retries. If another request already built the new
+    // generation while this one was reading the old one, use that picture.
+    for (let attempt = 1; ; attempt++) {
+      if (attentionCache && Date.now() >= attentionCache.at && Date.now() < attentionCache.until) return servePicture(attentionCache.value, attentionCache.changesAt);
+      const started = attentionGen;
+      const value = await singleFlight(`attention:${started}`, async () => {
+        const built = await computeAttention();
+        const value = { ...built.value, version: `${bootId}:${started}` };
+        if (started === attentionGen) {
+          // A slow, superseded read must not replace the fresh picture's timer or conversation list.
+          picturedThreads = built.pictured;
+          unread = built.missed;
+          const at = Date.now();
+          if (pictureTimer) clearTimeout(pictureTimer);
+          pictureTimer = built.changesAt === Infinity ? null : setTimeout(changed, Math.min(built.changesAt - at + 10, 3600_000));
+          pictureTimer?.unref?.();
+          if (!unread) attentionCache = { at, until: Math.min(at + ATTENTION_TTL_MS, built.changesAt), changesAt: built.changesAt, value };
+        }
+        return servePicture(value, built.changesAt);
+      });
+      // A board that keeps changing gets the last answer, and the change signal brings the caller back.
+      if (started === attentionGen || attempt === 3) return value;
+    }
+  }
+
+  const openGoalTitles = async () => new Map((await attention()).goals.map((g) => [g.key, g.leadTitle]));
 
   bb.rpc.register(rpcContract, {
     ...createSiteRpc({ workspaceRoot, runCli: (argv, ctx) => registration.run(argv, ctx) }),
     board: async ({ includeArchived, compact }) => {
-      const s = await persistentState(chiefThreadId).catch(() => "missing" as const);
+      const titles = await openGoalTitles();
+      const goals = team.goals(true);
+      for (const g of goals) if (g.status === "open") g.title = g.leadTitle = titles.get(`g${g.id}`) ?? g.title ?? g.leadTitle;
       return {
         // Full agent briefs and reports are only read in task_get.
-        tasks: board.list({ includeArchived }).map(t => compact ? { ...t, brief: "", summary: null } : t),
-        goals: team.goals(true),
+        tasks: board.list({ includeArchived }).map(t => {
+          const title = t.kind === "goal" ? titles.get(`g${t.goalId}`) ?? t.title : t.title;
+          return compact ? { ...t, title, brief: "", summary: null } : { ...t, title };
+        }),
+        goals,
         links: team.links(),
-        mapNodes: team.mapNodes(),
-        running: board.runningCount(),
-        projectId: await projectId(),
-        chief: { threadId: s === "missing" ? null : chiefThreadId, status: s === "missing" ? null : s.status, inbox: team.inboxPeek("chief").count },
       };
     },
-    dashboard: async () => {
-      const tasks = board.list({});
-      const activity = team.feed(300);
-      const agents = await Promise.all(team.list().map(s => agentCard(s.handle, tasks, activity)));
-      const counts: Record<string, number> = {};
-      for (const t of tasks) counts[t.status] = (counts[t.status] ?? 0) + 1;
-      const userReviews = tasks.filter(t => t.status === "review" && awaitsUserReview(t)).length;
-      await refreshApprovalAnswers();
-      const shown = new Map(pendingApprovalQuestions().map((question) => [question.approval_id, question]));
-      const approvals = team.approvals(false).flatMap((approval) => {
-        const question = shown.get(approval.id);
-        return question ? [{ ...approval, question: { text: question.question, threadId: question.thread_id } }] : [];
-      });
-      return { chief: await agentCard(null, tasks, activity), agents, approvals, counts, userReviews, goals: team.goals(), concerns: team.concerns() };
-    },
+    dashboard: () => ({ concerns: team.concerns() }),
     attention: () => attention(),
+    attention_version: async () => {
+      await checkLive().catch(() => {});
+      return unread ? "unread" : attentionVersion();
+    },
     feed: ({ limit }) => ({ items: team.feed(limit) }),
     task_get: async ({ id }) => {
       const task = board.require(id);
@@ -3654,17 +3709,10 @@ ${team.tpl("Team update")}${cont}`);
       return {
         task,
         activity: board.activity(task.id),
-        watches: watches.list({ includeFinished: true }).filter((w) => w.taskId === task.id),
+        watches: watches.list({ includeFinished: true, taskId: task.id }),
         children: board.list({ includeArchived: false, parentId: task.id }),
         threads,
       };
-    },
-    task_forThread: ({ threadId }) => {
-      const c = caller(threadId);
-      if (c.kind === "chief") return { task: null, role: "chief" };
-      if (c.kind === "desk") return { task: null, role: `@${c.handle}` };
-      if ("task" in c) return { task: c.task, role: c.kind };
-      return { task: null, role: null };
     },
     lead_quiet_state: async ({ threadId }) => {
       // Quiet threads: the Chief and each goal lead that takes messages (open or met).
@@ -3673,13 +3721,11 @@ ${team.tpl("Team update")}${cont}`);
       const leadThreadIds = quietLeadThreadIds();
       const enabled = hideTeamTurns() && leadThreadIds.length > 0;
       const isLead = Boolean(threadId && leadTakesTraffic(threadId));
-      const corrections = (db.prepare("SELECT * FROM reply_corrections ORDER BY rowid").all() as Correction[])
-        .filter(c => leadThreadIds.includes(c.threadId));
       // Previously loaded clients require these fields to show replies.
       const answerSince = Number.MAX_SAFE_INTEGER;
       const releasedRows: string[] = [];
       if (!enabled) {
-        return { enabled, corrections, answerSince, releasedRows, label, labels, leadThreadIds, isLead, hiddenRowIds: [], briefedUserRowIds: [], briefedTurnIds: [], briefedRowIds: [] };
+        return { enabled, answerSince, releasedRows, label, labels, leadThreadIds, isLead, hiddenRowIds: [], briefedUserRowIds: [], briefedTurnIds: [], briefedRowIds: [] };
       }
       const briefedUserRowIds = new Set<string>();
       const briefedTurnIds = new Set<string>();
@@ -3689,7 +3735,7 @@ ${team.tpl("Team update")}${cont}`);
         for (const id of keys.turnIds) briefedTurnIds.add(id);
       }
       return {
-        enabled, corrections, answerSince, releasedRows,
+        enabled, answerSince, releasedRows,
         label,
         labels,
         leadThreadIds,
@@ -3709,51 +3755,13 @@ ${team.tpl("Team update")}${cont}`);
       }
       return updated;
     },
-    task_move: ({ id, status, beforeId }) => board.move(id, status, beforeId, "user"),
-    task_start: ({ id }) => board.start(id, "user"),
-    task_plan: ({ id }) => board.plan(id, "user"),
-    task_reply: ({ id, text }) => board.reply(id, text, "user"),
-    task_review: ({ id, verdict, notes }) => board.review(id, verdict, notes, "user"),
-    task_stop: ({ id }) => board.stop(id, "user"),
     task_delete: async ({ id }) => {
       await board.delete(id, "user");
       return { ok: true, message: `Deleted ${id}` };
     },
-    task_adopt: ({ threadId, parentId }) => board.adopt(threadId, parentId, "user"),
-    agents: async ({ includeIdle }) => ({ agents: await agentsView(includeIdle) }),
     team_list: () => ({ specialists: team.list() }),
-    team_save: async (input) => {
-      const prev = team.get(input.handle);
-      const s = team.save(input);
-      team.feedLog("user", "team", `Saved @${s.handle}`, null, s.handle);
-      if ((prev?.harness ?? null) !== (s.harness ?? null)) await assignHarness(s.handle, s.harness, "user");
-      if (!s.enabled) await retireSpecialist(s.handle);
-      else void ensureDesk(s.handle).catch(() => undefined);
-      changed();
-      return team.require(s.handle);
-    },
-    team_delete: async ({ handle }) => {
-      await retireSpecialist(handle);
-      team.remove(handle);
-      changed();
-      return { ok: true, message: `Removed @${normalizeHandle(handle)}` };
-    },
-    team_memory: ({ handle, memory }) => {
-      team.setMemory(handle, memory);
-      changed();
-      return team.require(handle);
-    },
     chief_open: async () => ({ threadId: await ensureChief() }),
-    rule_add: async ({ text, urgent }) => {
-      const res = await addRule(text, "user", undefined, { urgent });
-      return { ok: true, message: res.urgent ? `Recorded B-${res.id}; woke ${res.sent} live team threads.` : `Recorded B-${res.id}; queued for ${res.queued} live team threads on their next wake.` };
-    },
-    team_broadcast: async ({ text, urgent }) => {
-      const res = await broadcast(text, "user", undefined, { urgent });
-      return { ok: true, message: res.urgent ? `Sent urgently to ${res.sent} live team threads.` : `Queued for ${res.queued} live team threads on their next wake.` };
-    },
     desk_open: async ({ handle }) => ({ threadId: await ensureDesk(handle) }),
-    approvals_list: ({ includeDecided }) => ({ approvals: team.approvals(includeDecided) }),
     approval_decide: ({ id, decision, note }) => decideApproval(id, decision, "user (dashboard)", note),
     harness_list: async () => {
       await ensureDefaults();
@@ -3766,7 +3774,6 @@ ${team.tpl("Team update")}${cont}`);
         light: team.levelHarness("light"),
         pool: team.standardPool(),
         providers: p.list,
-        health: Object.fromEntries(Object.entries(health.all(healthProbeSet())).map(([n, r]) => [n, { status: r.status, fails: r.fails, lastProbeAt: r.lastProbeAt, lastError: r.lastError }])),
       };
     },
     watches_list: ({ includeFinished }) => ({ watches: watches.list({ includeFinished }) }),
@@ -3782,12 +3789,6 @@ ${team.tpl("Team update")}${cont}`);
       const w = watches.stop(id);
       if (w.taskId) await board.recheckIdle(w.taskId);
       return w;
-    },
-    watch_delete: async ({ id }) => {
-      const w = watches.get(id);
-      watches.delete(id);
-      if (w?.taskId) await board.recheckIdle(w.taskId);
-      return { ok: true, message: `Deleted ${id}` };
     },
     flow_map: ({ windowHours }) => flowMap(windowHours),
   });
@@ -3901,7 +3902,6 @@ ${team.tpl("Team update")}${cont}`);
       bb.log.warn(`concern C-${cn.id}: ${String(e)}`);
       team.inboxPush(cn.taskId, `Concern C-${cn.id} on ${cn.about} could not be delivered: ${clip(cn.text, 900)}`);
     }
-    if (cn.forUser) notice("The reviewer needs you", clip(cn.text, 240), cn.taskId);
   }
 
   /** A task name (checked to exist) or a map box "N-3". */
@@ -3993,7 +3993,7 @@ ${team.tpl("Team update")}${cont}`);
   function approvalLine(a: Approval): string {
     const standing = a.status === "granted" ? standingOf(a.id) : null;
     const window = standing?.until != null
-      ? ` [standing approval ${Date.now() < standing.until ? "until" : "ended"} ${pt(standing.until)}${standing.from !== a.id ? `, under A-${standing.from}` : ""}]`
+      ? ` [standing approval ${Date.now() < standing.until && team.approval(standing.from).status === "granted" ? "until" : "ended"} ${pt(standing.until)}${standing.from !== a.id ? `, under A-${standing.from}` : ""}]`
       : standing ? " [standing approval, this request only]" : "";
     return `A-${a.id}  ${a.status.toUpperCase().padEnd(8)}${window} ${a.requester}${a.taskId ? ` (${a.taskId})` : ""}: ${a.action}${a.status === "pending" ? `\n      ${clip(a.details, 300)}` : a.decisionNote ? `\n      ${a.decidedBy}: ${clip(a.decisionNote, 200)}` : ""}`;
   }
@@ -4028,48 +4028,6 @@ ${team.tpl("Team update")}${cont}`);
           summary: "Open (if needed) and print a specialist's desk thread id",
           positionals: [{ name: "handle", description: "Specialist handle", required: true }],
           run: async ({ positionals }) => ({ exitCode: 0, stdout: `@${normalizeHandle(positionals.handle)} desk thread: ${await ensureDesk(positionals.handle)}` }),
-        }),
-        correct: cliCommand({
-          summary: "Correct an exact phrase inline in your own visible Chief or goal lead answer",
-          options: {
-            message: { type: "string", required: true, description: "Message sequence from its BB link, or latest" },
-            old: { type: "string", required: true, description: "Exact unique text from the original answer" },
-            new: { type: "string", required: true, description: "Corrected text" },
-            why: { type: "string", description: "Short explanation" },
-          },
-          run: async ({ options }, ctx) => {
-            const id = ctx.threadId;
-            if (!id || !leadTakesTraffic(id))
-              throw new PluginCliError("Correct an answer from its Chief or goal lead thread.", { code: "forbidden" });
-            const latest = options.message === "latest";
-            const seq = Number(options.message);
-            if (!latest && (!/^[1-9]\d*$/.test(options.message) || !Number.isSafeInteger(seq)))
-              throw new PluginCliError("Use a positive message sequence or latest.", { code: "invalid_value" });
-            const keys = team.leadBriefKeys(id);
-            const labels = quietLabels();
-            for await (const { rows } of leadTimeline(id)) {
-              const replies = visibleReplies(id, rows, keys, labels);
-              const row = latest ? replies.at(-1) : replies.find(r => r.messageSeq === seq);
-              if (!row?.text) continue;
-              if (!row.messageSeq) throw new Error("No message sequence yet. Use the short correction block.");
-              const reason = options.why ?? "";
-              const start = correctionOffset(row.text, options.old, options.new, reason);
-              const existing = db.prepare("SELECT * FROM reply_corrections WHERE threadId = ? AND rowId = ?")
-                .all(id, row.id) as Correction[];
-              for (const prior of existing) {
-                if (prior.start === start && prior.original === options.old && prior.replacement === options.new)
-                  return { exitCode: 0, stdout: "Already corrected inline. Do not repeat the correction." };
-                if (prior.start < start + options.old.length && start < prior.start + prior.original.length)
-                  throw new Error("This quote overlaps an earlier correction. Use a short correction block instead.");
-              }
-              db.prepare(`INSERT INTO reply_corrections
-                (threadId, rowId, start, original, replacement, reason, correctedAt) VALUES (?, ?, ?, ?, ?, ?, ?)`)
-                .run(id, row.id, start, options.old, options.new, reason, Date.now());
-              changed();
-              return { exitCode: 0, stdout: `Corrected @thread:${id}#msg=${row.messageSeq} inline. Do not repeat the correction.` };
-            }
-            throw new Error("No matching user-visible assistant answer in this thread.");
-          },
         }),
         brief: cliCommand({
           summary: "Show this turn's reply to the user or preview recent status",
@@ -4110,20 +4068,26 @@ ${team.tpl("Team update")}${cont}`);
           ],
           options: {
             goal: { type: "string", description: "The goal this is about (O-n): replies and messages for the Chief go to that goal's lead" },
-            wait: { type: "boolean", description: "From a job: park waiting for the reply (for @critic or @writer requests)" },
+            wait: { type: "boolean", description: "From a job: pause waiting for the reply (questions and confirmation/reply requests pause automatically; plain updates to a member or O-n deliver one-way)" },
           },
           run: async ({ positionals, options }, ctx) => {
             const c = caller(ctx.threadId);
             const to = normalizeHandle(positionals.to);
             const message = positionals.text.join(" ").trim();
+            const replyRequestRe = /\b(?:please\s+(?:confirm|reply)|reply\s+(?:with|when|once|to))\b/i;
+            const decisionRequestRe = /\b(?:please\s+(?:clarify|advise)|(?:i\s+|we\s+)?need\s+(?:a\s+decision|clarification|input))\b/i;
+            const asksForReply =
+              Boolean(options.wait) ||
+              /[?？]/.test(message.replace(/https?:\/\/\S+/gi, "")) ||
+              replyRequestRe.test(message) ||
+              decisionRequestRe.test(message);
             if (to === CRITIC && (c.kind === "chief" || c.kind === "coordinator") && /^check\s+draft\b/i.test(message))
               throw new Error("Send your reply directly. See Delivery in the user-facing guide.");
             if (c.kind === "worker" && (to === "chief" || /^o-\d+$/.test(to))) {
               const followUp = await board.workerFollowUp(c.task, message, actorOf(c));
               if (followUp) return { exitCode: 0, stdout: followUp };
-              if (c.task.status === "done" || c.task.status === "cancelled" ||
-                  !(/[?？]$/.test(message) || /^(please (?:confirm|clarify|advise)|(?:i |we )?need (?:a decision|clarification|input))\b/i.test(message))) {
-                throw new PluginCliError("From a job, `bb bbot ask chief|O-n` takes only a question: end it with \"?\" (or start with \"Please confirm/clarify/advise\" or \"Need a decision/clarification/input\"). Send a verified result with bb bbot done, progress with bb bbot report --progress, and a blocker with bb bbot block.", { code: "job_result" });
+              if (to === "chief" && (c.task.status === "done" || c.task.status === "cancelled" || !asksForReply)) {
+                throw new PluginCliError("From a job, `bb bbot ask chief` takes only a question: include \"?\" or pass `--wait` (or say \"Please confirm/reply/clarify/advise\" or \"Need a decision/clarification/input\"). Send a verified result with bb bbot done, progress with bb bbot report --progress, and a blocker with bb bbot block.", { code: "job_result" });
               }
             }
             const about = options.goal ? team.goalById(goalRef(options.goal)) :
@@ -4168,8 +4132,8 @@ ${team.tpl("Team update")}${cont}`);
             if (replyTo) replyHint = ` · reply: \`bb bbot ask ${replyTo} "…"\``;
             else if (c.kind === "desk") replyHint = ` · reply: \`bb bbot ask @${c.handle} "..."\``;
             else if (c.kind === "worker") replyHint = ` · reply: \`bb bbot reply ${c.task.id} "…"\``;
-            // A job that asks a question waits for the answer; one-way @writer/@critic updates do not park the worker.
-            const waitsForReply = c.kind === "worker" && to !== CRITIC && to !== "writer";
+            // A job pauses on a question, reply request or --wait; one-way updates to members or O-n deliver without parking.
+            const waitsForReply = c.kind === "worker" && to !== CRITIC && to !== "writer" && (to === "chief" || asksForReply);
             if (waitsForReply) {
               return propose(c, "question", c.task.id, message, "Need an answer from " + recipient + " to continue " + c.task.title,
                 { recipient: goalTo ? goalRecipient(goalTo.id) : closedGoal ? "chief" : to });
@@ -4178,7 +4142,7 @@ ${team.tpl("Team update")}${cont}`);
               c.kind === "worker" &&
               (to === CRITIC || to === "writer") &&
               (Boolean(options.wait) ||
-                /\b(?:please\s+(?:confirm|reply)|reply\s+(?:with|when|once|to))\b/i.test(message) ||
+                replyRequestRe.test(message) ||
                 (to === CRITIC &&
                   /\b(?:please\s+(?:review|check|compare|verify|approve)|pre-apply\s+review|review\s+request)\b/i.test(message)));
             if (parkForDirectReply) {
@@ -4683,9 +4647,9 @@ ${team.tpl("Team update")}${cont}`);
           summary: "Record one of the user's goals in their words (@critic, the chief or the user)",
           positionals: [{ name: "text", description: "The goal, in the user's words", required: true, variadic: true }],
           options: {
-            title: { type: "string", required: true, description: /* @site exampleGoal */ "Board name, also the lead's name: a short slug '<model or topic>-<target>' in the user's words, e.g. docs-index or search-v2.1" },
+            title: { type: "string", description: /* @site exampleGoal */ "Required unless reusing a lead. Stored goal name and initial thread name: a short slug '<model or topic>-<target>' in the user's words, e.g. docs-index or search-v2.1" },
             criteria: { type: "string", description: "What done means: criteria and constraints the user stated or clearly implied" },
-            "lead-title": { type: "string", description: /* @site exampleLead */ "Lead thread name: the goal's slug (defaults to --title when that is a slug), e.g. search-v2.1" },
+            "lead-title": { type: "string", description: /* @site exampleLead */ "Name for a new lead thread: the goal's slug (defaults to --title when that is a slug), e.g. search-v2.1" },
             "lead-from": { type: "string", description: /* @site helpReuseLead */ "Reuse the live lead thread of a closed related or follow-on goal, e.g. O-n" },
             level: { type: "string", description: "user-facing (the default for goal leads)" },
           },
@@ -4695,7 +4659,7 @@ ${team.tpl("Team update")}${cont}`);
             if (options.level && options.level.trim().toLowerCase() !== "user-facing") {
               throw new PluginCliError("Goal leads always run on user-facing; omit --level.", { code: "invalid_value" });
             }
-            const title = plainWords(options.title, TITLE_WORDS, "Goal title", { slugStyle: true });
+            let title = options.title === undefined ? null : plainWords(options.title, TITLE_WORDS, "Goal title", { slugStyle: true });
             const leadTitle = explicitLeadTitle(options["lead-title"]);
             let reuse: { from: Goal; threadId: string } | null = null;
             if (options["lead-from"] !== undefined) {
@@ -4710,18 +4674,20 @@ ${team.tpl("Team update")}${cont}`);
               if (owner && owner.status === "open") {
                 throw new PluginCliError(`O-${from.id}'s lead thread already leads open goal O-${owner.id}; close O-${owner.id} first.`, { code: "lead_in_use" });
               }
-              if ((await persistentState(from.leadThreadId)) === "missing") {
+              const lead = await board.threadLookup(from.leadThreadId);
+              if (!lead || lead.archived) {
                 throw new PluginCliError(`O-${from.id}'s lead thread (@thread:${from.leadThreadId}) is no longer live (archived or deleted).`, { code: "lead_missing" });
               }
+              title ??= lead.title || from.title;
               reuse = { from, threadId: from.leadThreadId };
             }
+            if (!title) throw new PluginCliError("--title is required unless reusing a named lead.", { code: "missing_option" });
             const text = positionals.text.join(" ");
             const id = team.addGoal(text, options.criteria ?? "", title, "user-facing", leadTitle);
             const hasBrief = Boolean(text.trim() && options.criteria?.trim());
             if (reuse) {
               const plan = board.attachGoalLead(id, reuse.threadId, reuse.from.id, actorOf(c), hasBrief);
               const o = team.goalById(id);
-              await bb.sdk.threads.update({ threadId: reuse.threadId, title: o.leadTitle }).catch((e) => bb.log.warn(`rename lead O-${id}: ${String(e)}`));
               const handoff = [
                 `[bbot] You now lead O-${o.id} (${o.title ?? o.text}), carrying over from O-${reuse.from.id}.`,
                 `Goal: ${o.text}`,
@@ -4973,10 +4939,10 @@ ${team.tpl("Team update")}${cont}`);
           summary: "Correct a goal's wording (the user's words) or its criteria (@critic, the chief or the user)",
           positionals: [{ name: "id", description: /* @site helpGoalId */ "Goal id, e.g. O-n", required: true }],
           options: {
-            title: { type: "string", description: /* @site exampleTitle */ "Board name: the same short slug as the lead's name, e.g. search-v2.1 (syncs lead name when equal; override with --lead-title)" },
+            title: { type: "string", description: /* @site exampleTitle */ "Stored goal name: a short slug, e.g. search-v2.1 (never renames the lead's thread)" },
             text: { type: "string", description: "The goal, in the user's words" },
             criteria: { type: "string", description: "What done means" },
-            "lead-title": { type: "string", description: /* @site exampleLead */ "Lead thread name: the goal's slug (defaults to --title when that is a slug), e.g. search-v2.1" },
+            "lead-title": { type: "string", description: "Initial name for a new lead thread (never renames an existing thread)" },
             level: { type: "string", description: "user-facing (the default for goal leads)" },
           },
           run: async ({ positionals, options }, ctx) => {
@@ -4990,16 +4956,6 @@ ${team.tpl("Team update")}${cont}`);
               explicitLeadTitle(options["lead-title"]));
             if (o.status === "open") {
               board.ensureGoalPlan(o.id);
-              if (o.leadThreadId && o.leadTitle !== before.leadTitle) {
-                if (options["lead-title"] !== undefined) {
-                  await bb.sdk.threads.update({ threadId: o.leadThreadId, title: o.leadTitle });
-                } else {
-                  const live = await persistentState(o.leadThreadId);
-                  if (live !== "missing" && live.title === before.leadTitle) {
-                    await bb.sdk.threads.update({ threadId: o.leadThreadId, title: o.leadTitle });
-                  }
-                }
-              }
               if (!team.flag(`goalStartLegacy:${o.id}`) && !o.userHoldReason && o.text.trim() && o.criteria.trim() &&
                   ["backlog", "ready"].includes(board.require(o.planTaskId!).status)) {
                 await ensureGoalLead(o.id, true).catch((e) => bb.log.warn(`brief edited goal O-${o.id}: ${String(e)}`));
@@ -5063,7 +5019,7 @@ ${team.tpl("Team update")}${cont}`);
           },
           run: async ({ positionals, options }, ctx) => {
             const c = caller(ctx.threadId);
-            const isCritic = (c.kind === "desk" && c.handle === CRITIC) || c.kind === "reviewer";
+            const isCritic = isCriticCaller(c);
             if (!isCritic && c.kind !== "user") throw new PluginCliError("Only @critic raises concerns.", { code: "forbidden", hint: 'Tell @critic: `bb bbot ask @critic "<what, evidence>"`.' });
             const target = await concernTarget(positionals.about, "threadId" in c ? c.threadId : undefined);
             const text = positionals.text.join(" ");
@@ -5130,7 +5086,6 @@ ${team.tpl("Team update")}${cont}`);
   ${team.tpl("Concern for the user")}`
                 : `CONCERN C-${cn.id} escalated by @critic (on ${cn.about}, unresolved): ${clip(cn.text, 1200)}\n  ${team.tpl("Concern escalated")}`,
             );
-            if (aboutChief) notice("The reviewer needs you", clip(cn.text, 240), cn.taskId);
             const recipientName = concernRecipient.startsWith("goal:") ? `O-${concernRecipient.slice(5)}'s lead` : "the Chief";
             team.feedLog(label(c), "concern", `C-${cn.id} escalated${aboutChief ? " to the user" : ` to ${recipientName}`}`, cn.taskId, CRITIC);
             await flushMailbox(concernRecipient, true);
@@ -5156,7 +5111,7 @@ ${team.tpl("Team update")}${cont}`);
           summary: "List approval requests (pending first)",
           options: { all: { type: "boolean", description: "Include decided ones" }, json: { type: "boolean", description: "Machine-readable output" } },
           run: ({ options }) => {
-            const as = team.approvals(options.all);
+            const as = team.approvals(options.all).map((a) => ({ ...a, liveGrant: team.liveGrant(a.id) }));
             return out(options.json, as, as.length ? as.map(approvalLine).join("\n") : "No pending approvals.");
           },
         }),
@@ -5308,13 +5263,6 @@ ${team.tpl("Team update")}${cont}`);
             const id = numId(positionals.id, "A");
             const evidence = await requireUserApproval(c, id, "granted", options.note ?? null, options);
             const granted = await decideApproval(id, "granted", label(c), options.note, evidence);
-            if (options.from !== undefined && c.kind !== "user") {
-              const prior = team.approval(numId(options.from, "A"));
-              if (prior.status === "pending") {
-                db.transaction(() => withdrawPendingApproval(prior.id, `Superseded by A-${id}: the user changed the plan.`))();
-                changed();
-              }
-            }
             return { exitCode: 0, stdout: approvalLine(granted) };
           },
         }),
@@ -5326,9 +5274,8 @@ ${team.tpl("Team update")}${cont}`);
             const c = caller(ctx.threadId);
             const id = numId(positionals.id, "A");
             const evidence = await requireUserApproval(c, id, "withdrawn", options.note ?? null, options);
-            const revoked = await decideApproval(id, "withdrawn", label(c), options.note, evidence);
+            const records = [recordDecision(id, "withdrawn", label(c), options.note, evidence)];
             // Ending a standing approval ends every request recorded under it.
-            const lines = [approvalLine(revoked)];
             const withdrawal = db.prepare(`SELECT * FROM approval_reply_evidence WHERE approval_id = ? AND decision = 'withdrawn'
               ORDER BY replied_at DESC LIMIT 1`).get(id) as Record<string, unknown> | undefined;
             const family = db.prepare(`SELECT DISTINCT e.approval_id AS id FROM approval_reply_evidence e JOIN approvals a ON a.id = e.approval_id
@@ -5341,9 +5288,11 @@ ${team.tpl("Team update")}${cont}`);
                   .run(withdrawal.thread_id, withdrawal.reply_seq, under, team.approval(under).action, withdrawal.quote,
                     withdrawal.replied_at, withdrawal.reviewed_by, withdrawal.reviewed_at);
               } : undefined;
-              lines.push(approvalLine(await decideApproval(under, "withdrawn", label(c), `${options.note} (the standing approval it was granted under ended)`, copy)));
+              records.push(recordDecision(under, "withdrawn", label(c), `${options.note} (the standing approval it was granted under ended)`, copy));
             }
-            return { exitCode: 0, stdout: lines.join("\n") };
+            changed();
+            for (const { send } of records) await send();
+            return { exitCode: 0, stdout: records.map(({ a }) => approvalLine(a)).join("\n") };
           },
         }),
         broadcast: cliCommand({
@@ -5504,10 +5453,8 @@ ${team.tpl("Team update")}${cont}`);
             requireUserOrChief(caller(ctx.threadId), "disable specialists");
             const s = team.require(positionals.handle);
             team.save({ ...s, enabled: false });
-            return retireSpecialist(s.handle).then(() => {
-              changed();
-              return { exitCode: 0, stdout: `Disabled @${s.handle}; it gets no new work (its desk stays open).` };
-            });
+            changed();
+            return { exitCode: 0, stdout: `Disabled @${s.handle}; it gets no new work (its desk stays open).` };
           },
         }),
         remember: cliCommand({

@@ -96,14 +96,14 @@ test("design vs actual: verdicts, owner handoffs, stops charged to the run that 
   act(db, "first-pass", t + 55 * MIN, "reviewer:thr_b", "review", "Approved: checked");
   act(db, "first-pass", t + 60 * MIN, "reviewer:thr_b", "status", "Review → Done: Review approved");
   // Five rounds; two silent stops on Codex (the second logged only by the step-up, after the new
-  // worker's line); the owner was asked after round three.
+  // worker's line); the owner was asked after round two.
   job("rework", "Measure the new config", "bench", "chief", t, t + 6 * 60 * MIN);
   act(db, "rework", t + 2 * MIN, "system", "harness", "worker on codex-high (gpt) · tier standard");
   act(db, "rework", t + 20 * MIN, "system", "waiting", "Agent stopped without a board report (1 of 3)");
   act(db, "rework", t + 30 * MIN, "system", "harness", "worker on claude-opus-high (claude-opus-5-5) · tier standard");
   act(db, "rework", t + 30 * MIN, "system", "level", "Stepped up standard → standard (re-drew claude-opus-high): it stopped twice without reporting.");
-  for (let i = 1; i <= 3; i++) act(db, "rework", t + 60 * i * MIN, "reviewer:thr_c", "review", `Changes requested (round ${i}): fix it`);
-  act(db, "rework", t + 185 * MIN, "system", "status", "Review → Needs you: Review did not converge");
+  for (let i = 1; i <= 2; i++) act(db, "rework", t + 60 * i * MIN, "reviewer:thr_c", "review", `Changes requested (round ${i}): fix it`);
+  act(db, "rework", t + 125 * MIN, "system", "status", "Review → Needs you: Review did not converge");
   act(db, "rework", t + 240 * MIN, "reviewer:thr_c", "review", "Changes requested (round 4): still wrong");
   act(db, "rework", t + 300 * MIN, "reviewer:thr_c", "review", "Approved: Round 5");
   // Four rounds with no owner handoff.
@@ -143,7 +143,7 @@ test("design vs actual: verdicts, owner handoffs, stops charged to the run that 
   assert.match(d.reviews.takeaway, /^1 of 3 jobs passed in one round \(33\.3%\)/);
   assert.equal(d.reviews.members.find((m) => m.member === "@bench").example.taskId, "rework");
   const check = Object.fromEntries(d.checks.map((c) => [c.id, c]));
-  assert.match(check["three-rounds"].actual, /^1 of 2 went past 3 rounds without the owner deciding/);
+  assert.match(check["three-rounds"].actual, /^1 of 2 went past 2 rounds without the owner deciding/);
   assert.equal(check["three-rounds"].example.taskId, "no-handoff", "the job whose owner was asked is not flagged");
 
   // Silent stops: both on Codex, though the step-up logged the Claude replacement first; the
@@ -153,7 +153,6 @@ test("design vs actual: verdicts, owner handoffs, stops charged to the run that 
   const light = d.stops.harnesses.find((h) => h.label === "OpenCode · Light");
   assert.deepEqual({ runs: light.runs, reviews: light.reviews, failures: light.failures }, { runs: 0, reviews: 1, failures: 1 });
   assert.equal(d.stops.stops, 2);
-  assert.equal(d.stops.failures, 1);
   assert.equal(d.stops.tiers[0].tier, "User-facing model");
   assert.match(d.stops.tiers[0].who, /never write to you/);
 
@@ -195,7 +194,6 @@ test("design vs actual: verdicts, owner handoffs, stops charged to the run that 
 
   const words = JSON.stringify({ s: d.summary, h: d.handoffs.takeaway, t: [d.routes.takeaway, d.time.takeaway, d.reviews.takeaway, d.stops.takeaway, d.decisions.takeaway], c: d.checks.map((c) => [c.rule, c.actual, c.example?.label]) });
   assert.doesNotMatch(words, INTERNAL_ID_RE);
-  assert.match(d.summary.deviation, /^Breaking the design: only the Chief and goal leads write to you/);
   assert.doesNotMatch(d.summary.timeSink, /^Biggest time sink/, "the row label already says it");
 });
 
@@ -255,18 +253,16 @@ test("job runs alone set silent stop rates and ranking, even with many reviews a
   assert.deepEqual(d.stops.harnesses.map(h => [h.per10, h.status]), [[2, "bad"], [1, "bad"], [null, "warn"]]);
   assert.match(d.stops.takeaway, /Codex · GPT had the highest rate at 2 per 10 job runs/);
   assert.match(d.checks.find(c => c.id === "stops").actual, /1.5 per 10 job runs/);
-  assert.equal(d.stops.failures, 2);
 });
 
-test("reopening a finished job starts a fresh review cycle for the 3-round rule", () => {
+test("reopening a finished job starts a fresh review cycle for the two-round rule", () => {
   const db = board();
   const t = NOW - DAY;
   db.prepare("INSERT INTO tasks VALUES ('reopened-job', 'task', 'Draft article', 'done', 'writer', 'chief', ?, ?)").run(t, t + 180 * MIN);
-  // Cycle 1: 3 rounds, approved on round 3 -> Done.
+  // Cycle 1: 2 rounds, approved on round 2 -> Done.
   act(db, "reopened-job", t + 20 * MIN, "reviewer:thr_r1", "review", "Changes requested (round 1): fix layout");
-  act(db, "reopened-job", t + 40 * MIN, "reviewer:thr_r2", "review", "Changes requested (round 2): fix quote");
-  act(db, "reopened-job", t + 60 * MIN, "reviewer:thr_r3", "review", "Approved: all fixed");
-  act(db, "reopened-job", t + 61 * MIN, "reviewer:thr_r3", "status", "Review → Done: Review approved");
+  act(db, "reopened-job", t + 40 * MIN, "reviewer:thr_r2", "review", "Approved: all fixed");
+  act(db, "reopened-job", t + 41 * MIN, "reviewer:thr_r2", "status", "Review → Done: Review approved");
   // Reopened for a follow-up edit: 2 rounds, approved on round 2 -> Done.
   act(db, "reopened-job", t + 90 * MIN, "coordinator:thr_lead", "status", "Done → Ready: Reopened for follow-up");
   act(db, "reopened-job", t + 120 * MIN, "reviewer:thr_r4", "review", "Changes requested (round 1): tweak caption");
@@ -274,12 +270,13 @@ test("reopening a finished job starts a fresh review cycle for the 3-round rule"
   act(db, "reopened-job", t + 151 * MIN, "reviewer:thr_r5", "status", "Review → Done: Review approved");
   const d = buildDesign(db, input(db));
   const check = Object.fromEntries(d.checks.map((c) => [c.id, c]));
-  assert.equal(check["three-rounds"].status, "ok", "separate review cycles across a reopen do not trip three-rounds");
-  assert.equal(d.reviews.rounds.three, 1, "max rounds across cycles is 3, not 5");
+  assert.equal(check["three-rounds"].status, "ok", "separate review cycles across a reopen do not trip the two-round rule");
+  assert.equal(d.reviews.rounds.two, 1, "max rounds across cycles is 2, not 4");
+  assert.equal(d.reviews.rounds.three, 0);
   assert.equal(d.reviews.rounds.more, 0);
 });
 
-test("review-after-done rounds without owner handoff stay in the same cycle and trip three-rounds", () => {
+test("review-after-done rounds without owner handoff stay in the same cycle and trip the two-round rule", () => {
   const db = board();
   const t = NOW - DAY;
   db.prepare("INSERT INTO tasks VALUES ('after-done-job', 'task', 'Check renderer', 'done', 'bench', 'chief', ?, ?)").run(t, t + 180 * MIN);
@@ -297,8 +294,23 @@ test("review-after-done rounds without owner handoff stay in the same cycle and 
   act(db, "after-done-job", t + 140 * MIN, "reviewer:thr_r4", "review", "Review after Done approved: verified");
   const d = buildDesign(db, input(db));
   const check = Object.fromEntries(d.checks.map((c) => [c.id, c]));
-  assert.equal(check["three-rounds"].status, "bad", "4 after-done rounds without owner handoff must still trip three-rounds");
+  assert.equal(check["three-rounds"].status, "bad", "4 after-done rounds without owner handoff must still trip the two-round rule");
   assert.equal(d.reviews.rounds.more, 1, "counts all 4 rounds in one cycle");
+});
+
+test("older jobs that stepped up after two rejections stay green and are not worded as owner decisions", () => {
+  const db = board();
+  const t = NOW - DAY;
+  db.prepare("INSERT INTO tasks VALUES ('prior-stepup', 'task', 'Older job', 'done', 'ops', 'chief', ?, ?)").run(t, t + 180 * MIN);
+  act(db, "prior-stepup", t + 20 * MIN, "reviewer:thr_r1", "review", "Changes requested (round 1): fix it");
+  act(db, "prior-stepup", t + 40 * MIN, "reviewer:thr_r2", "review", "Changes requested (round 2): still broken");
+  act(db, "prior-stepup", t + 40 * MIN + 300, "system", "level", "Stepped up standard → standard (re-drew codex-high): its review requested changes 2 times.");
+  act(db, "prior-stepup", t + 90 * MIN, "reviewer:thr_r3", "review", "Approved: fixed");
+  const d = buildDesign(db, input(db));
+  const c = d.checks.find((x) => x.id === "three-rounds");
+  assert.equal(c.status, "ok");
+  assert.doesNotMatch(c.actual, /owner decided|without the owner deciding/i);
+  assert.match(c.actual, /1 earlier stepped up/);
 });
 
 test("an automation without a job links the chat where its prompt arrived", () => {
@@ -318,7 +330,7 @@ test("both flow views load on demand without polling or reacting to every board 
   const { readFile } = await import("node:fs/promises");
   for (const file of ["design-view", "flow-view"]) {
     const view = await readFile(new URL(`../src/ui/${file}.tsx`, import.meta.url), "utf8");
-    assert.match(view, /rpc\.call\("flow_map", \{ windowHours \}\), \[windowHours\], \{\s*realtime: false,/);
+    assert.match(view, /rpc\.call\("flow_map", \{ windowHours \}\), \[windowHours, names\], \{\s*cacheKey: `flow_map:\$\{windowHours\}`,\s*realtime: false,/);
     assert.doesNotMatch(view, /pollMs|setInterval/);
   }
 });

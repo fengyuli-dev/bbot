@@ -1,11 +1,11 @@
 import { fixtureId } from "./fixture-id.mjs";
+import { bootTeam } from "./team-fixture.mjs";
 import assert from "node:assert/strict";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import {
-  createFakePluginHost,
   makeMessageDispatchHookContext,
   makePluginAgentConfigurationContext,
   makeThreadResponse,
@@ -27,77 +27,34 @@ test("goal add --lead-from reuses a closed goal's live lead with routing, instru
   await at("agent-team/references/user-facing.md", "# Talking with the user\n\nGuide.\n");
   await at("team-goal-lead/SKILL.md", "---\nname: team-goal-lead\n---\n\nLead role.\n");
 
-  const threads = new Map();
   const timelines = new Map();
   const prompts = new Map();
-  const spawned = [];
-  const sent = [];
   const unarchived = [];
-  let host = createFakePluginHost({
-    pluginId: "bbot",
-    agentSkillIds: ["agent-team-commands"],
-    sdk: {
-      projects: { list: async () => [{ id: "proj_test", name: "Workspace", sources: [{ path: root, isDefault: true }] }] },
-      providers: { list: async () => [] },
-      threads: {
-        get: async ({ threadId }) => {
-          const thread = threads.get(threadId);
-          if (!thread) throw Object.assign(new Error("missing"), { status: 404 });
-          return thread;
-        },
-        spawn: async (payload) => {
-          const thread = makeThreadResponse({ id: `thr_${spawned.length + 1}`, status: "idle", title: payload.title });
-          spawned.push({ thread, ...payload });
-          threads.set(thread.id, thread);
-          return thread;
-        },
-        send: async (message) => { sent.push(message); },
-        update: async ({ threadId, title }) => {
-          const thread = threads.get(threadId);
-          if (thread && title) threads.set(threadId, { ...thread, title });
-        },
-        archive: async ({ threadId }) => {
-          const thread = threads.get(threadId);
-          if (thread) threads.set(threadId, { ...thread, archivedAt: Date.now() });
-        },
-        unarchive: async ({ threadId }) => {
-          unarchived.push(threadId);
-          const thread = threads.get(threadId);
-          if (thread) threads.set(threadId, { ...thread, archivedAt: null });
-        },
-        timeline: async ({ threadId }) => ({
-          rows: timelines.get(threadId) ?? [],
-          timelinePage: { olderCursor: null },
-        }),
-        promptHistory: async ({ threadId }) => prompts.get(threadId) ?? [],
-        events: { list: async () => [] },
+  const { host, threads, spawned, sent, live, cli, ok } = await bootTeam(t, plugin, {
+    root, agentSkillIds: ["agent-team-commands"], review: false,
+    threadSdk: ({ threads }) => ({
+      update: async ({ threadId, title }) => {
+        const thread = threads.get(threadId);
+        if (thread && title) threads.set(threadId, { ...thread, title });
       },
-    },
+      archive: async ({ threadId }) => {
+        const thread = threads.get(threadId);
+        if (thread) threads.set(threadId, { ...thread, archivedAt: Date.now() });
+      },
+      unarchive: async ({ threadId }) => {
+        unarchived.push(threadId);
+        const thread = threads.get(threadId);
+        if (thread) threads.set(threadId, { ...thread, archivedAt: null });
+      },
+      timeline: async ({ threadId }) => ({ rows: timelines.get(threadId) ?? [], timelinePage: { olderCursor: null } }),
+      promptHistory: async ({ threadId }) => prompts.get(threadId) ?? [],
+    }),
   });
-  t.after(async () => {
-    await host.harness.lifecycle.dispose();
-    await rm(root, { recursive: true, force: true });
-  });
-  await plugin(host.bb);
-  const db = host.bb.storage.database();
-  for (const [key, id] of [["chiefThreadId", "thr_chief"], ["relayThreadId", "thr_relay"]]) {
+  for (const [handle, id] of [["critic", "thr_critic"], ["bench", "thr_bench"]]) {
     threads.set(id, makeThreadResponse({ id, status: "idle" }));
-    db.prepare("INSERT INTO strings (key, value) VALUES (?, ?)").run(key, id);
+    live.prepare("UPDATE specialists SET desk_thread_id = ? WHERE handle = ?").run(id, handle);
   }
-  host = await host.harness.lifecycle.reload(plugin);
-  const live = host.bb.storage.database();
-  live.prepare("UPDATE meta SET value = 0 WHERE key = 'chiefStale'").run();
-  threads.set("thr_critic", makeThreadResponse({ id: "thr_critic", status: "idle" }));
-  threads.set("thr_bench", makeThreadResponse({ id: "thr_bench", status: "idle" }));
-  live.prepare("UPDATE specialists SET desk_thread_id = ? WHERE handle = 'critic'").run("thr_critic");
-  live.prepare("UPDATE specialists SET desk_thread_id = ? WHERE handle = 'bench'").run("thr_bench");
-
-  const cli = (argv, threadId) => host.harness.behavior.runCli(argv, { threadId, projectId: "proj_test" });
-  const ok = async (argv, threadId) => {
-    const res = await cli(argv, threadId);
-    assert.equal(res.exitCode, 0, res.stderr);
-    return res.stdout;
-  };
+  t.after(() => rm(root, { recursive: true, force: true }));
   const rpc = (method, input) => host.harness.behavior.callRpc(method, input);
   const allText = (m) => m.input.map((b) => b.text).join("\n");
 
@@ -118,6 +75,7 @@ test("goal add --lead-from reuses a closed goal's live lead with routing, instru
 
   // 2. Create follow-on goal O-n reusing O-n's live lead.
   const spawnedBefore = spawned.length;
+  threads.get(lead1).title = "My v9 thread";
   const g2Out = await ok([
     "goal", "add", "Roll out v2 to staging",
     "--title", "Roll out v9 to prod",
@@ -129,7 +87,12 @@ test("goal add --lead-from reuses a closed goal's live lead with routing, instru
   assert.equal(spawned.length, spawnedBefore, "must reuse live lead without spawning a new thread");
   assert.match(g2Out, new RegExp(`reusing lead from O-${g1}.*@thread:${lead1}`));
   assert.equal((await ok(["goal", "lead", `O-${g2}`])).trim(), `@thread:${lead1}`);
-  assert.equal(threads.get(lead1).title, "rollout-v9-prod");
+  assert.equal(threads.get(lead1).title, "My v9 thread", "a reused lead keeps the user's title");
+
+  const board = await rpc("board", { compact: true, includeArchived: false });
+  assert.equal(board.goals.find(g => g.id === g2).title, "My v9 thread");
+  assert.equal(board.goals.find(g => g.id === g1).title, "Qualify v9 weights");
+  assert.equal(live.prepare("SELECT title FROM goals WHERE id = ?").get(g2).title, "Roll out v9 to prod");
 
   // Handoff notice reached the reused lead hidden from the user.
   const handoff = sent.at(-1);
@@ -203,8 +166,11 @@ test("goal add --lead-from reuses a closed goal's live lead with routing, instru
   assert.equal((await rpc("lead_quiet_state", { threadId: dropLead })).leadThreadIds.includes(dropLead), false);
 
   const spawnedBeforeDropReuse = spawned.length;
-  const g4Out = await ok(["goal", "add", "Combined path", "--title", "Combined path", "--lead-from", `O-${g3}`], "thr_chief");
+  threads.get(dropLead).title = "My combined path";
+  const g4Out = await ok(["goal", "add", "Combined path", "--lead-from", `O-${g3}`], "thr_chief");
   const g4 = Number(g4Out.match(/O-(\d+)/)[1]);
+  assert.equal(live.prepare("SELECT title FROM goals WHERE id = ?").get(g4).title, "My combined path");
+  assert.match((await cli(["goal", "add", "No lead"], "thr_chief")).stderr, /--title/);
   assert.equal(spawned.length, spawnedBeforeDropReuse);
   assert.equal((await ok(["goal", "lead", `O-${g4}`])).trim(), `@thread:${dropLead}`);
 

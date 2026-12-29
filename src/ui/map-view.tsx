@@ -7,7 +7,7 @@ import type { Goal, Task, TaskLink } from "../contract";
 import { withoutIds, TONE_ORDER, taskTone, type UserAsks } from "./common";
 import { RunningJobs, TaskCard, taskTitle } from "./task-card";
 import { shortTaskName } from "./plain";
-import { mapSurfaces, planMap, toEdge, visibleGraph, type Box, type Edge } from "./map-layout";
+import { mapSurfaces, planMap, toEdge, type Box, type Edge } from "./map-layout";
 
 const GY = 12;
 const EST_1L_H = 58;
@@ -39,7 +39,6 @@ function stateRank(b: Box, asks: UserAsks): number {
   return TONE_ORDER.indexOf(taskTone(b.task, asks));
 }
 
-/** Header metadata for MapView: hidden earlier tasks and which link styles are drawn. */
 /** Lines take the state of the task they lead into: green into running work, blue into waiting or planned work, gray otherwise. */
 const EDGE_COLOR = {
   run: "var(--ca-run, #059669)",
@@ -53,18 +52,6 @@ function edgeHue(task: Task | undefined, asks: UserAsks, jobs: React.ContextType
   if (tone === "active" && task.status === "running") return task.waitingOn ? "next" : "run";
   if (tone === "next") return "next";
   return null;
-}
-
-export function mapHeaderInfo(tasks: readonly Task[], links: readonly TaskLink[], showAll: boolean) {
-  const { live, hiddenCount, hiddenTasks } = visibleGraph(tasks, links, showAll);
-  return {
-    hiddenCount,
-    hiddenTasks,
-    hasNeeds: live.some((e) => e.rel === "needs"),
-    hasFeeds: live.some((e) => e.rel === "feeds" || e.rel === "replaces"),
-    hasRelated: live.some((e) => e.rel === "related"),
-    hasEdges: live.length > 0,
-  };
 }
 
 export function MapView({

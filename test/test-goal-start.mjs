@@ -1,3 +1,4 @@
+import { bootTeam } from "./team-fixture.mjs";
 import assert from "node:assert/strict";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -34,64 +35,28 @@ async function fixture(t) {
   await put("team-chief-of-staff/SKILL.md", "---\nname: team-chief-of-staff\nmetadata:\n  team-handle: chief\n---\n\n# Chief\n");
   await put("team-goal-lead/SKILL.md", "---\nname: team-goal-lead\n---\n\n# Goal lead\n\nStart by planning the brief.\n");
 
-  const threads = new Map();
-  const spawned = [];
-  const sent = [];
   let failSpawns = 0;
-  let host = createFakePluginHost({
-    pluginId: "bbot",
-    sdk: {
-      projects: { list: async () => [{ id: "proj_test", name: "Workspace", sources: [{ path: root, isDefault: true }] }] },
-      providers: { list: async () => [] },
-      threads: {
-        get: async ({ threadId }) => {
-          const thread = threads.get(threadId);
-          if (!thread) throw Object.assign(new Error("missing"), { status: 404 });
-          return thread;
-        },
-        spawn: async (payload) => {
-          if (failSpawns > 0) {
-            failSpawns--;
-            throw new Error("simulated launch failure");
-          }
-          const thread = makeThreadResponse({ id: `thr_${spawned.length + 1}`, status: "idle", title: payload.title });
-          spawned.push({ thread, ...payload });
-          threads.set(thread.id, thread);
-          return thread;
-        },
-        send: async (message) => { sent.push(message); },
-        update: async () => {},
-        archive: async () => {},
-        stop: async () => {},
-        timeline: async () => ({ rows: [], timelinePage: { olderCursor: null } }),
-        events: { list: async () => [] },
-        promptHistory: async () => [],
+  const f = await bootTeam(t, plugin, {
+    root, emptyTimeline: true, review: false,
+    threadSdk: ({ threads, spawned }) => ({
+      spawn: async (payload) => {
+        if (failSpawns > 0) {
+          failSpawns--;
+          throw new Error("simulated launch failure");
+        }
+        const thread = makeThreadResponse({ id: `thr_${spawned.length + 1}`, status: "idle", title: payload.title });
+        spawned.push({ thread, ...payload });
+        threads.set(thread.id, thread);
+        return thread;
       },
-    },
+    }),
   });
-  t.after(async () => {
-    await host.harness.lifecycle.dispose();
-    await rm(root, { recursive: true, force: true });
-  });
-  await plugin(host.bb);
-  const initialDb = host.bb.storage.database();
-  for (const [key, id] of [["chiefThreadId", "thr_chief"], ["relayThreadId", "thr_relay"]]) {
-    threads.set(id, makeThreadResponse({ id, status: "idle" }));
-    initialDb.prepare("INSERT INTO strings (key, value) VALUES (?, ?)").run(key, id);
-  }
-  host = await host.harness.lifecycle.reload(plugin);
-  host.bb.storage.database().prepare("UPDATE meta SET value = 0 WHERE key = 'chiefStale'").run();
-
-  const run = (argv, threadId) => host.harness.behavior.runCli(argv, { threadId, projectId: "proj_test" });
-  const ok = async (argv, threadId) => {
-    const result = await run(argv, threadId);
-    assert.equal(result.exitCode, 0, result.stderr);
-    return result.stdout;
-  };
+  const { host, threads, spawned, sent, run, ok } = f;
+  t.after(() => rm(root, { recursive: true, force: true }));
   const text = (message) => message.input.map((block) => block.text).join("\n");
   const prompt = (launch) => launch.prompt ?? launch.input.map((block) => block.text).join("\n");
   const leadLaunch = (lead) => spawned.find((item) => item.thread.id === lead);
-  const plan = (id) => host.bb.storage.database().prepare(
+  const plan = (id) => f.live.prepare(
     "SELECT t.* FROM goals g JOIN tasks t ON t.id = g.plan_task_id WHERE g.id = ?",
   ).get(id);
   const add = async (title, { criteria = CRITERIA, chief = false } = {}) => {
@@ -104,11 +69,11 @@ async function fixture(t) {
   };
   return {
     host, roles, root, threads, spawned, sent, run, ok, text, prompt, leadLaunch, plan, add,
-    db: () => host.bb.storage.database(),
+    db: () => f.live,
     failNextSpawn: () => { failSpawns++; },
-    reload: async () => { host = await host.harness.lifecycle.reload(plugin); },
+    reload: f.reload,
     dispatch: (threadId, initiator, senderThreadId, text) =>
-      host.harness.inspection.registrations.hooks["message.dispatch"](makeMessageDispatchHookContext({
+      f.host.harness.inspection.registrations.hooks["message.dispatch"](makeMessageDispatchHookContext({
         thread: { id: threadId }, initiator, senderThreadId,
         input: { blocks: [{ type: "text", text, mentions: [] }] },
       })),

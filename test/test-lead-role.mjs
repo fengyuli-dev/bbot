@@ -119,7 +119,7 @@ test("goal leads run on team-goal-lead and the user-facing guide and settle stuc
     host.bb.storage.database().prepare("UPDATE tasks SET status = 'needs_you', review_rounds = ? WHERE id = 'candidate-check'").run(rounds);
   stuck(1);
   assert.notEqual((await cli(["move", "candidate-check", "done"], goal.lead)).exitCode, 0);
-  stuck(4);
+  stuck(2);
   await ok(["move", "candidate-check", "done"], goal.lead);
   await ok(["add", "Other check", "--name", "other-check", "--for-user", "Check something else."], "thr_chief");
   host.bb.storage.database().prepare("UPDATE tasks SET status = 'needs_you', review_rounds = 4 WHERE id = 'other-check'").run();

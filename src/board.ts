@@ -31,11 +31,22 @@ import {
 } from "./contract";
 import { CRITIC, UNASSIGNABLE, type Team } from "./team";
 import { assertReadableText, findInternalIds, sanitizeDerivedSlug, type ReadableLookup } from "./readable-names";
-import { clip } from "./util";
+import { clip, dbGeneration } from "./util";
+import { silentMinutes, SILENCE_MS } from "./recovery";
 import { activeWatchSummary, activeWatchSummaries } from "./watches";
 
 /** Longest notice kept in a mailbox: enough for a job's full done summary. */
 const NOTICE_MAX = 20_000;
+
+const PLACEHOLDER_SUMMARY_RE = /^(?:done|fixed|ok|okay|completed|finished|tbd|todo|wip|n\/?a|none|placeholder|see above|same|yes|no|x|\.+|-+)[.!\s]*$/i;
+
+/** Reject empty or placeholder done summaries before entering review. */
+export function assertDoneSubmission(summary: string): void {
+  const trimmed = summary.trim();
+  if (!trimmed || trimmed.length < 4 || PLACEHOLDER_SUMMARY_RE.test(trimmed)) {
+    throw new Error("Provide a concrete --summary with results, evidence paths, links, or numbers instead of an empty or placeholder summary.");
+  }
+}
 
 export const BOARD_MIGRATIONS = [
   `CREATE TABLE IF NOT EXISTS tasks (
@@ -85,8 +96,24 @@ export const HARNESS_REASON_MIGRATIONS = [
   `ALTER TABLE tasks ADD COLUMN harness_reason TEXT`,
 ];
 
+/** Records of sends made on December 27, 2026. Nothing reads them; the shipped statement stays. */
+export const OUTBOX_MIGRATIONS = [
+  `CREATE TABLE delivery_intents (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, destination TEXT NOT NULL, occurrence TEXT,
+    created INTEGER NOT NULL, version INTEGER NOT NULL DEFAULT 0,
+    phase TEXT NOT NULL, attempt INTEGER NOT NULL DEFAULT 0, failures INTEGER NOT NULL DEFAULT 0,
+    next INTEGER NOT NULL DEFAULT 0, issued INTEGER, watermark INTEGER, fingerprint TEXT,
+    payload TEXT, updates TEXT NOT NULL, receipt TEXT, completed INTEGER, alerted INTEGER NOT NULL DEFAULT 0
+  );
+  CREATE UNIQUE INDEX delivery_claim ON delivery_intents(occurrence) WHERE completed IS NULL;
+  CREATE INDEX delivery_due ON delivery_intents(next) WHERE completed IS NULL;
+  CREATE INDEX delivery_target ON delivery_intents(destination) WHERE completed IS NULL;
+  CREATE INDEX delivery_match ON delivery_intents(fingerprint);
+  CREATE INDEX delivery_completed ON delivery_intents(occurrence, completed)`,
+];
+
 /** Review rounds that may send findings back before the user decides. */
-export const MAX_REVIEW_ROUNDS = 3;
+export const MAX_REVIEW_ROUNDS = 2;
 /** Marks a team message delivered to the Chief or a goal lead. */
 export const TEAM_MESSAGE_MARK = "[team message] ";
 /** Stops without a report before the lead or the Chief takes over recovery. */
@@ -230,7 +257,6 @@ export interface BoardConfig {
 
 export interface BoardHooks {
   changed: () => void;
-  notice: (title: string, body: string, taskId: string) => void;
   stopWatches: (taskId: string, note: string) => void;
   /** Every activity line, for @critic's feed. */
   activity?: (taskId: string, actor: string, kind: string, text: string) => void;
@@ -240,8 +266,12 @@ export interface BoardHooks {
 
 export class Board {
   private dispatching = false;
+  private passSeen = false;
+  private startable = new Map<string, number>();
   private dispatchAgain = false;
   private readonly starting = new Set<string>();
+  private activeCache: { key: string; at: number; nextExpiryAt: number; rows: Row[]; byId: Map<string, number>; withoutPending: Task[]; withPending: Task[] | null } | null = null;
+  private allCache: { key: string; at: number; nextExpiryAt: number; rows: Row[]; byId: Map<string, number>; withoutPending: Task[]; withPending: Task[] | null } | null = null;
 
   constructor(
     private readonly bb: BbPluginApi,
@@ -297,13 +327,12 @@ export class Board {
     };
   }
 
-  /** Rename a task everywhere it is referenced, and keep the old name as an alias. */
+  /** Rename a task everywhere it is referenced, and keep the old name as an alias. Its threads keep their titles. */
   async rename(id: string, wanted: string, actor: string): Promise<Task> {
     const t = this.require(id);
     if (t.kind === "goal" && t.goalId !== null && this.team.goalById(t.goalId).planTaskId === t.id)
       throw new Error("Manage this goal with `bb bbot goal`.");
-    const lookup = this.readableLookup();
-    const name = validName(wanted, lookup);
+    const name = validName(wanted, this.readableLookup());
     if (name === t.id) return t;
     if (this.starting.has(t.id) || this.starting.has(`plan:${t.id}`)) throw new Error(`${t.id} is starting its agent; rename it in a moment.`);
     const fresh = this.freeName(name);
@@ -320,15 +349,8 @@ export class Board {
       this.team.renameInLinks(t.id, fresh);
     });
     tx();
-    for (const [threadId, title] of [
-      [t.threadId, t.kind === "goal" ? `lead · ${fresh}` : fresh],
-      [t.reviewerThreadId, `review · ${fresh}`],
-    ] as const) {
-      if (!threadId) continue;
-      assertReadableText(title, "Job thread title", lookup, { slugStyle: true });
-      await this.bb.sdk.threads.updatePluginMetadata({ threadId, set: { taskId: fresh } }).catch(() => undefined);
-      await this.bb.sdk.threads.update({ threadId, title }).catch(() => undefined);
-    }
+    for (const threadId of [t.threadId, t.reviewerThreadId])
+      if (threadId) await this.bb.sdk.threads.updatePluginMetadata({ threadId, set: { taskId: fresh } }).catch(() => undefined);
     this.log(fresh, actor, "rename", `Renamed from ${t.id}`);
     this.changed();
     return this.require(fresh);
@@ -338,14 +360,15 @@ export class Board {
     deps: string[];
     kids: { n: number; d: number };
     watch: ReturnType<typeof activeWatchSummary>;
-  }): Task {
+    statuses: ReadonlyMap<string, TaskStatus>;
+  }, omitPendingHarness = false): Task {
     const deps = batch?.deps ?? this.depsOf(r.id);
-    const blockedBy = deps.filter((d) => this.row(d)?.status !== "done");
+    const blockedBy = deps.filter((d) => (batch?.statuses.get(d) ?? this.row(d)?.status) !== "done");
     const kids = batch?.kids ?? this.db
       .prepare(`SELECT COUNT(*) n, SUM(CASE WHEN status = 'done' THEN 1 ELSE 0 END) d FROM tasks WHERE parent_id = ? AND status != 'cancelled'`)
       .get(r.id) as { n: number; d: number | null };
     const watch = batch?.watch ?? activeWatchSummary(this.db, r.id);
-    const pendingMove = this.jobMoveForRow(r);
+    const pendingMove = omitPendingHarness ? null : this.jobMoveForRow(r);
     return {
       id: r.id,
       kind: r.kind,
@@ -384,7 +407,6 @@ export class Board {
       childCount: kids.n,
       childDone: kids.d ?? 0,
       activeWatches: watch.count,
-      overdueWatches: watch.overdueCount,
       waitingOn: watch.waitingOn ?? (r.waiting_for && r.status !== "needs_you" ? `an answer from ${r.waiting_for}` : null),
       heldBy: r.status === "needs_you" ? r.waiting_for : null,
       waitingSince: r.waiting_since,
@@ -398,6 +420,12 @@ export class Board {
   }
 
   get(id: string): Task | null {
+    const now = Date.now();
+    const cached = this.activeCache;
+    if (cached && now >= cached.at && now < cached.nextExpiryAt && cached.key === dbGeneration(this.db)) {
+      const hit = cached.byId.get(normalizeId(id));
+      if (hit !== undefined) return this.snapshotTasks(cached, false)[hit]!;
+    }
     const r = this.row(id);
     return r ? this.toTask(r) : null;
   }
@@ -408,12 +436,86 @@ export class Board {
     return t;
   }
 
-  list(opts: { includeArchived?: boolean; parentId?: string | null; status?: TaskStatus[]; assignee?: string } = {}): Task[] {
+  private buildTasks(rows: Row[], omitPendingHarness: boolean): Task[] {
+    // Small filtered reads need no full-table aggregates. Large boards used to
+    // scan every task and watch once per card, including already finished work.
+    if (rows.length < 8) return rows.map((r) => this.toTask(r, undefined, omitPendingHarness));
+    const children = new Map<string, { n: number; d: number }>();
+    for (const group of this.db.prepare(`SELECT parent_id, COUNT(*) n, SUM(status = 'done') d
+      FROM tasks WHERE parent_id IS NOT NULL AND status != 'cancelled' GROUP BY parent_id`).all() as
+      { parent_id: string; n: number; d: number }[]) children.set(group.parent_id, group);
+    const deps = new Map<string, string[]>();
+    for (const row of this.db.prepare("SELECT task_id, depends_on FROM task_deps ORDER BY depends_on").all() as
+      { task_id: string; depends_on: string }[]) {
+      const ids = deps.get(row.task_id) ?? [];
+      ids.push(row.depends_on);
+      deps.set(row.task_id, ids);
+    }
+    const watch = activeWatchSummaries(this.db);
+    const statuses = new Map(rows.map((r) => [r.id, r.status]));
+    return rows.map((r) => this.toTask(r, {
+      deps: deps.get(r.id) ?? [], kids: children.get(r.id) ?? { n: 0, d: 0 }, watch: watch(r.id), statuses,
+    }, omitPendingHarness));
+  }
+
+  private listSnapshot(includeArchived: boolean, now: number) {
+    const key = dbGeneration(this.db);
+    const existing = includeArchived ? this.allCache : this.activeCache;
+    if (existing && existing.key === key && now >= existing.at && now < existing.nextExpiryAt) return existing;
+    const rows = (includeArchived
+      ? this.db.prepare(`SELECT * FROM tasks ORDER BY position, seq`).all()
+      : this.db.prepare(`SELECT * FROM tasks WHERE (status NOT IN ('done','cancelled') OR COALESCE(finished_at, updated_at) > ?) ORDER BY position, seq`).all(now - 14 * 24 * 3600_000)
+    ) as Row[];
+    let nextExpiryAt = Infinity;
+    if (!includeArchived) {
+      for (const r of rows) {
+        if (r.status === "done" || r.status === "cancelled") {
+          nextExpiryAt = Math.min(nextExpiryAt, (r.finished_at ?? r.updated_at) + 14 * 24 * 3600_000);
+        }
+      }
+    }
+    const withoutPending = this.buildTasks(rows, true);
+    const byId = new Map(rows.map((r, i) => [r.id, i]));
+    const snap = { key, at: now, nextExpiryAt, rows, byId, withoutPending, withPending: null as Task[] | null };
+    if (includeArchived) this.allCache = snap;
+    else this.activeCache = snap;
+    return snap;
+  }
+
+  private snapshotTasks(snap: NonNullable<Board["activeCache"]>, omitPendingHarness: boolean): Task[] {
+    if (omitPendingHarness) return snap.withoutPending;
+    if (!snap.withPending) {
+      snap.withPending = snap.rows.map((r, i) => {
+        const move = this.jobMoveForRow(r);
+        const task = snap.withoutPending[i]!;
+        return move?.kind === "same_provider" ? { ...task, pendingHarness: move.target } : task;
+      });
+    }
+    return snap.withPending;
+  }
+
+  list(opts: { includeArchived?: boolean; parentId?: string | null; status?: TaskStatus[]; assignee?: string; omitPendingHarness?: boolean } = {}): Task[] {
+    const now = Date.now();
+    const includeArchived = Boolean(opts.includeArchived);
+    const omitPendingHarness = Boolean(opts.omitPendingHarness);
+    const hasFilter = opts.parentId !== undefined || Boolean(opts.status?.length) || Boolean(opts.assignee);
+    if (!hasFilter) return this.snapshotTasks(this.listSnapshot(includeArchived, now), omitPendingHarness).slice();
+    const cached = includeArchived ? this.allCache : this.activeCache;
+    if (cached && now >= cached.at && now < cached.nextExpiryAt && cached.key === dbGeneration(this.db)) {
+      const parentId = opts.parentId === undefined ? undefined : opts.parentId === null ? null : this.resolveId(opts.parentId);
+      const statuses = opts.status?.length ? new Set(opts.status) : null;
+      const assignee = opts.assignee ? opts.assignee.replace(/^@/, "") : null;
+      return this.snapshotTasks(cached, omitPendingHarness).filter((t) =>
+        (parentId === undefined || t.parentId === parentId) &&
+        (!statuses || statuses.has(t.status)) &&
+        (!assignee || t.assignee === assignee),
+      );
+    }
     const where: string[] = [];
     const args: unknown[] = [];
-    if (!opts.includeArchived) {
+    if (!includeArchived) {
       where.push(`(status NOT IN ('done','cancelled') OR COALESCE(finished_at, updated_at) > ?)`);
-      args.push(Date.now() - 14 * 24 * 3600_000);
+      args.push(now - 14 * 24 * 3600_000);
     }
     if (opts.parentId !== undefined) {
       where.push(opts.parentId === null ? `parent_id IS NULL` : `parent_id = ?`);
@@ -430,24 +532,7 @@ export class Board {
     const rows = this.db
       .prepare(`SELECT * FROM tasks ${where.length ? `WHERE ${where.join(" AND ")}` : ""} ORDER BY position, seq`)
       .all(...args) as Row[];
-    // Small filtered reads need no full-table aggregates. Large boards used to
-    // scan every task and watch once per card, including already finished work.
-    if (rows.length < 8) return rows.map((r) => this.toTask(r));
-    const children = new Map<string, { n: number; d: number }>();
-    for (const group of this.db.prepare(`SELECT parent_id, COUNT(*) n, SUM(status = 'done') d
-      FROM tasks WHERE parent_id IS NOT NULL AND status != 'cancelled' GROUP BY parent_id`).all() as
-      { parent_id: string; n: number; d: number }[]) children.set(group.parent_id, group);
-    const deps = new Map<string, string[]>();
-    for (const row of this.db.prepare("SELECT task_id, depends_on FROM task_deps ORDER BY depends_on").all() as
-      { task_id: string; depends_on: string }[]) {
-      const ids = deps.get(row.task_id) ?? [];
-      ids.push(row.depends_on);
-      deps.set(row.task_id, ids);
-    }
-    const watch = activeWatchSummaries(this.db);
-    return rows.map((r) => this.toTask(r, {
-      deps: deps.get(r.id) ?? [], kids: children.get(r.id) ?? { n: 0, d: 0 }, watch: watch(r.id),
-    }));
+    return this.buildTasks(rows, omitPendingHarness);
   }
 
   activity(id: string): Activity[] {
@@ -474,7 +559,7 @@ export class Board {
    * With reviews: live critic reviews.
    */
   private slotsUsed(scope: { assignee?: string | null; reviews?: boolean } = {}): number {
-    const tasks = this.list({ status: ["running", "review"] }).filter((t) => t.kind === "task");
+    const tasks = this.list({ status: ["running", "review"], omitPendingHarness: true }).filter((t) => t.kind === "task");
     const working = (t: Task) => t.status === "running" && t.activeWatches === 0;
     const reviewing = (t: Task) => t.status === "review" && t.reviewerThreadId !== null;
     // Reviews of "review after" jobs run while the job is already Done.
@@ -493,6 +578,24 @@ export class Board {
     const spec = this.team.get(t.assignee);
     if (spec) return this.slotsUsed({ assignee: spec.handle }) >= spec.maxParallel;
     return this.slotsUsed({ assignee: null }) >= UNASSIGNED_LIMIT;
+  }
+
+  /** When each queued job or review could first have been started (nothing before it, and a free slot), by task id. */
+  startableSince(tasks = this.list({ status: ["ready"], omitPendingHarness: true })): ReadonlyMap<string, number> {
+    const ready = tasks.filter((t) => t.status === "ready" && t.kind === "task" && !t.blockedBy.length && !this.atLimit(t)).map((t) => t.id);
+    const reviews = (this.db.prepare(`SELECT id FROM tasks WHERE kind = 'task' AND status IN ('review', 'done') AND attention IN (?, ?) AND reviewer_thread_id IS NULL`)
+      .all(AWAITING_REVIEWER, AWAITING_HARNESS) as { id: string }[]).map((r) => r.id);
+    const slot = reviews.length > 0 && this.slotsUsed({ reviews: true }) < (this.team.get(CRITIC)?.maxParallel ?? 3);
+    const ids = new Set([...ready, ...(slot ? reviews : [])]);
+    for (const id of this.startable.keys()) if (!ids.has(id)) this.startable.delete(id);
+    for (const id of ids) if (!this.startable.has(id)) this.startable.set(id, Date.now());
+    return this.startable;
+  }
+
+  /** Whether the dispatcher is starting jobs right now. Whoever asked is told when that ends. */
+  passRunning(): boolean {
+    if (this.dispatching) this.passSeen = true;
+    return this.dispatching;
   }
 
   runningCount(): number {
@@ -930,15 +1033,26 @@ export class Board {
     return projectId;
   }
 
-  private threadTitleFor(t: Task, role: "worker" | "reviewer" | "coordinator"): string {
-    if (role === "coordinator" && t.goalId !== null) return this.team.goalById(t.goalId).leadTitle;
+  /** The title a replacement thread keeps: the old thread's own, which the user may have chosen. */
+  async threadTitle(threadId: string): Promise<string | null> {
+    const old = await this.bb.sdk.threads.get({ threadId }).catch((e: { status?: number }) => {
+      if (e.status === 404) return null;
+      throw e;
+    });
+    return old?.title || null;
+  }
+
+  private async threadTitleFor(t: Task, role: "worker" | "reviewer" | "coordinator"): Promise<string> {
+    const kept = role !== "reviewer" && t.threadId && (await this.threadTitle(t.threadId));
+    if (kept) return kept;
     const base = t.kind === "goal" && t.goalId !== null ? this.team.goalById(t.goalId).leadTitle : t.id;
-    return role === "reviewer" ? `review · ${base}` : base;
+    const title = role === "reviewer" ? `review · ${base}` : base;
+    assertReadableText(title, "Job thread title", this.readableLookup(), { slugStyle: true });
+    return title;
   }
 
   private async spawn(t: Task, role: "worker" | "reviewer" | "coordinator", prompt: string, chainOverride?: (string | null)[]): Promise<string> {
-    const threadTitle = this.threadTitleFor(t, role);
-    assertReadableText(threadTitle, "Job thread title", this.readableLookup(), { slugStyle: true });
+    const threadTitle = await this.threadTitleFor(t, role);
     const projectId = await this.resolveProject(t);
     const spec = this.team.get(t.assignee);
     const critic = this.team.get(CRITIC);
@@ -1082,13 +1196,12 @@ export class Board {
           if (a.startsWith("Submitted summary: ")) shownAnswers.add(a.slice("Submitted summary: ".length));
         }
       }
-      const promptReason = history.length > 0 ? reason.replace(/\nLatest findings:[\s\S]*$/, "") : reason;
       const reviewBlock = history.length > 0
         ? `### Open review findings and earlier worker answers\n${this.formatReviewRounds(history, "####", { markLatestOpen: true })}`
         : "";
       const stateBlock = await this.oldThreadState(t, row, old, shownAnswers);
       const handoff = [
-        this.team.tpl("Step-up handoff", { from: cur, reason: clip(promptReason, 2500), thread: old ?? "(none)" }),
+        this.team.tpl("Step-up handoff", { from: cur, reason: clip(reason, 2500), thread: old ?? "(none)" }),
         reviewBlock,
         stateBlock,
       ]
@@ -1629,6 +1742,7 @@ export class Board {
     const t = this.require(id);
     if (t.status === "done" || t.status === "cancelled") throw new Error(`${t.id} is already ${STATUS_LABEL[t.status]}.`);
     if (t.status === "review") throw new Error(`${t.id} is already in Review; wait for the verdict.`);
+    assertDoneSubmission(summary);
     if (userOutcome?.trim()) {
       assertReadableText(userOutcome, "--for-user", this.readableLookup());
       this.set(t.id, { user_outcome: userOutcome.trim() });
@@ -1657,7 +1771,6 @@ export class Board {
     if (t.reviewMode === "agent") {
       await this.startReview(t.id);
     } else {
-      this.hooks.notice("Ready for your review", t.title, t.id);
       this.escalate(this.require(t.id), `is waiting for the USER's review. Summary: ${clip(summary, 900)}`);
     }
     this.changed();
@@ -1671,7 +1784,6 @@ export class Board {
     this.setStatus(t.id, "needs_you", actor, "Blocked", {
       attention: reason, silent_stops: 0, waiting_for: this.askAddress(t).who, waiting_since: Date.now(),
     }, "block");
-    this.hooks.notice("Task blocked", t.title, t.id);
     this.escalate(this.require(t.id), `is BLOCKED: ${reason}. ${this.team.tpl("Blocked", { task: t.id })}`);
     this.changed();
     return this.require(t.id);
@@ -1713,7 +1825,6 @@ export class Board {
     } else {
       const findings = notes?.trim() || "Changes requested (no details given).";
       this.log(t.id, actor, "review", `Review after Done found problems: ${findings}`);
-      this.hooks.notice("The reviewer found problems", t.title, t.id);
       this.escalate(this.require(t.id), `is Done, but its review after Done found problems. ${this.team.tpl("Review after: findings")}\n${clip(findings, 3000)}`);
     }
     this.changed();
@@ -1784,8 +1895,6 @@ export class Board {
     this.log(t.id, actor, "review", `Changes requested (round ${rounds}): ${findings}`);
     this.set(t.id, { review_rounds: rounds });
     await this.retireReviewer(t);
-    // Second rejection below the top level: a stronger model takes over instead of another round.
-    if (rounds >= 2 && t.kind === "task" && (await this.stepUp(this.require(t.id), `its review requested changes ${rounds} times. ${this.team.tpl("Review changes requested")}\nLatest findings:\n${findings}`))) return this.require(t.id);
     if (rounds >= MAX_REVIEW_ROUNDS || !t.threadId) {
       // The job's lead (or whoever asked for it) settles a review that does not converge; it is
       // not a decision for the user.
@@ -1813,10 +1922,8 @@ export class Board {
   }
 
   private finish(id: string, actor: string, note: string, summary?: string, reviewed = false) {
-    const t = this.require(id);
     this.setStatus(id, "done", actor, note, summary ? { summary } : {});
     const done = this.require(id);
-    this.hooks.notice("Task finished", t.title, t.id);
     this.afterDone(done, reviewed).catch((e) => this.bb.log.warn(`afterDone ${id}: ${String(e)}`));
   }
 
@@ -2146,15 +2253,21 @@ export class Board {
     void this.dispatch();
   }
 
+  /** Whether BB will send one of the thread's queued messages by itself. Fails when the queue cannot be read. */
+  async queueDrains(threadId: string): Promise<boolean> {
+    const queued = await this.bb.sdk.threads.queuedMessages.list({ threadId });
+    return queued.some((m) => DRAINING_QUEUE_STATES.has(m.state) && m.waitingOn?.kind !== "superseded");
+  }
+
   /** True when BB will start another turn on its own: one already started, or a queued message will drain. */
-  private async turnFollows(threadId: string): Promise<boolean> {
+  async turnFollows(threadId: string): Promise<boolean> {
     // Queue before thread, so a row claimed between the reads is caught once BB marks the thread starting.
-    const queued = await Promise.resolve().then(() => this.bb.sdk.threads.queuedMessages.list({ threadId })).catch(() => null);
-    if (queued?.some((m) => DRAINING_QUEUE_STATES.has(m.state) && m.waitingOn?.kind !== "superseded")) return true;
+    const drains = await this.queueDrains(threadId).catch(() => null);
+    if (drains) return true;
     const live = await Promise.resolve().then(() => this.bb.sdk.threads.get({ threadId })).catch(() => null);
     if (live && (live.status === "active" || live.status === "starting")) return true;
     // BB never sends a superseded retry on its own; only the list tells those apart from live rows.
-    return queued ? false : Boolean(live?.queuedMessageCount);
+    return drains === null && Boolean(live?.queuedMessageCount);
   }
 
   // BB emits thread.failed before queuing its restart continuation. Startup
@@ -2271,7 +2384,6 @@ export class Board {
     // An easy job's cheapest model may be unavailable: move it up instead of stopping.
     if (hit.role === "worker" && t.level === "light" && (await this.stepUp(t, `its agent failed: ${clip(error ?? "unknown error", 400)}`))) return;
     this.setStatus(t.id, "needs_you", "system", `${hit.role} thread failed`, { attention: `The ${hit.role} thread failed: ${clip(error ?? "unknown error", 1500)}` });
-    this.hooks.notice("Task failed", t.title, t.id);
     this.escalate(this.require(t.id), `FAILED (${hit.role} thread): ${clip(error ?? "unknown error", 600)}`);
     this.changed();
     void this.dispatch();
@@ -2284,7 +2396,6 @@ export class Board {
     const t = hit.task;
     if (t.status === "done" || t.status === "cancelled") return;
     this.log(t.id, "system", "question", `${hit.role} is asking: ${clip(title, 400)}`);
-    this.hooks.notice("Needs you", t.title, t.id);
     this.changed();
   }
 
@@ -2385,12 +2496,18 @@ export class Board {
     if (live && live.status === "idle") await this.onThreadIdle(t.threadId, null);
   }
 
-  async threadState(threadId: string): Promise<ThreadState | null> {
+  async threadState(threadId: string): Promise<(ThreadState & { queuedMessages: number }) | null> {
+    return this.threadLookup(threadId).catch(() => null);
+  }
+
+  /** The thread's state, or null when there is no such thread; throws when the lookup itself fails. */
+  async threadLookup(threadId: string): Promise<(ThreadState & { queuedMessages: number; title?: string | null }) | null> {
     try {
       const t = await this.bb.sdk.threads.get({ threadId });
-      return { id: t.id, title: t.title || t.titleFallback || t.id, status: t.status, archived: t.archivedAt !== null || t.deletedAt !== null, updatedAt: t.updatedAt };
-    } catch {
-      return null;
+      return { id: t.id, title: t.title, status: t.status, archived: t.archivedAt !== null || t.deletedAt !== null, updatedAt: t.updatedAt, queuedMessages: t.queuedMessageCount ?? 0 };
+    } catch (e) {
+      if ((e as { status?: number }).status === 404) return null;
+      throw e;
     }
   }
 
@@ -2439,7 +2556,8 @@ export class Board {
     try {
       do {
         this.dispatchAgain = false;
-        const ready = this.list({ status: ["ready"] }).sort(
+        this.startableSince();
+        const ready = this.list({ status: ["ready"], omitPendingHarness: true }).sort(
           (a, b) => a.position - b.position,
         );
         for (const t of ready) {
@@ -2464,7 +2582,7 @@ export class Board {
           }
         }
         // Reviews that waited for a reviewer slot.
-        for (const t of this.list({ status: ["review"] })) {
+        for (const t of this.list({ status: ["review"], omitPendingHarness: true })) {
           if (awaitingStart(t.attention) && !t.reviewerThreadId) await this.startReview(t.id);
         }
         const waitingAfter = this.db.prepare(`SELECT id FROM tasks WHERE status = 'done' AND attention IN (?, ?) AND reviewer_thread_id IS NULL`).all(AWAITING_REVIEWER, AWAITING_HARNESS) as { id: string }[];
@@ -2472,6 +2590,8 @@ export class Board {
       } while (this.dispatchAgain);
     } finally {
       this.dispatching = false;
+      if (this.passSeen) this.changed();
+      this.passSeen = false;
     }
   }
 
@@ -2489,7 +2609,7 @@ export class Board {
   async sweepFinished(): Promise<number> {
     let archived = 0;
     const cutoff = Date.now() - 5 * 60_000;
-    for (const t of this.list({ includeArchived: true, status: ["done", "cancelled"] })) {
+    for (const t of this.list({ includeArchived: true, status: ["done", "cancelled"], omitPendingHarness: true })) {
       if ((t.finishedAt ?? t.updatedAt) > cutoff) continue;
       for (const threadId of [t.kind === "goal" ? null : t.threadId, t.reviewerThreadId]) {
         if (!threadId) continue;
@@ -2510,7 +2630,7 @@ export class Board {
   async chase(): Promise<void> {
     const now = Date.now();
     // Goals waiting for @critic's sign-off: remind it after 30 min, tell the chief after 2 h.
-    for (const t of this.list({ status: ["review"] })) {
+    for (const t of this.list({ status: ["review"], omitPendingHarness: true })) {
       if (t.attention !== CRITIC_SIGNOFF) continue;
       const key = `${t.id}:signoff`;
       if (now - (this.chased.get(key) ?? 0) < 60 * 60_000) continue;
@@ -2522,11 +2642,11 @@ export class Board {
         this.hooks.requestSignoff?.(t, t.summary ?? "(see the goal)");
       }
     }
-    for (const t of this.list({ status: ["running", "needs_you"] })) {
+    for (const t of this.list({ status: ["running", "needs_you"], omitPendingHarness: true })) {
       if (t.kind !== "task" || t.awaitingFollowUp) continue;
       const key = `${t.id}:${t.status}`;
       const last = this.chased.get(key) ?? 0;
-      if (now - last < 60 * 60_000) continue;
+      if (now - last < SILENCE_MS) continue;
       if (t.status === "needs_you" && now - t.updatedAt > 2 * 3600_000) {
         this.chased.set(key, now);
         this.escalate(t, `has been waiting in Needs you for ${Math.round((now - t.updatedAt) / 3600_000)} h: ${clip(t.attention ?? "", 300)}`);
@@ -2538,10 +2658,49 @@ export class Board {
           this.escalate(t, `has waited ${Math.round((now - since) / 60_000)} min for ${t.waitingOn} to its question (\`bb bbot show ${t.id}\`); answer with \`bb bbot reply ${t.id} "…"\`.`);
         }
       } else if (t.status === "running" && t.activeWatches === 0 && t.threadId) {
-        const live = await this.threadState(t.threadId);
-        if (live && live.status === "active" && now - live.updatedAt > 60 * 60_000) {
-          this.chased.set(key, now);
-          this.escalate(t, `has been running with no thread activity for ${Math.round((now - live.updatedAt) / 60_000)} min; it may be stuck.`);
+        const id = t.threadId;
+        const mark = this.turnMarks.get(id);
+        const current = () => {
+          if (this.turnMarks.get(id) !== mark) return null;
+          const task = this.get(t.id);
+          return task?.threadId === id && task.status === "running" && !task.activeWatches && !task.waitingSince ? task : null;
+        };
+        const live = await this.threadState(id);
+        if (!live) continue;
+        const facts = {
+          active: live.status === "active" && !live.archived,
+          updatedAt: live.updatedAt,
+          lastAlert: this.chased.get(key),
+        };
+        if (silentMinutes(facts, now) !== "read" || !current()) continue;
+
+        // Only a candidate for the existing hourly notice needs an event read.
+        // Failed and empty reads leave the next pass free to try again.
+        const latest = await this.bb.sdk.threads.events
+          .list({ threadId: id, order: "desc", limit: "1" })
+          .then((events) => events[0])
+          .catch(() => undefined);
+        if (!latest || latest.threadId !== id || !current()) continue;
+        const eventAt = latest.createdAt ?? null;
+        if (typeof silentMinutes({ ...facts, eventAt }, now) !== "number") continue;
+
+        // A new turn or an owner change during the read invalidates the notice.
+        const confirmed = await this.threadState(id);
+        const task = current();
+        if (!confirmed || !task || confirmed.updatedAt !== live.updatedAt) continue;
+        const at = Date.now();
+        const minutes = silentMinutes(
+          {
+            active: confirmed.status === "active" && !confirmed.archived,
+            updatedAt: confirmed.updatedAt,
+            lastAlert: this.chased.get(key),
+            eventAt,
+          },
+          at,
+        );
+        if (typeof minutes === "number") {
+          this.chased.set(key, at);
+          this.escalate(task, `has been running with no thread activity for ${minutes} min; it may be stuck.`);
         }
       }
     }
@@ -2813,7 +2972,7 @@ export function validName(name: string, lookup?: ReadableLookup): string {
 const STOP = new Set(["a", "an", "the", "and", "or", "of", "for", "to", "on", "in", "at", "by", "with", "from", "into", "via", "as", "is", "be", "but", "not", "so", "that", "this", "one"]);
 
 /** A short readable name from a title: the part after the last colon, first words, at most ~32 characters. */
-export function nameFromTitle(title: string): string {
+function nameFromTitle(title: string): string {
   const colon = title.lastIndexOf(":");
   const head = colon >= 0 ? title.slice(0, colon).toLowerCase() : "";
   const tail = colon >= 0 ? title.slice(colon + 1) : title;

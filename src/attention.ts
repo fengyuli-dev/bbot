@@ -1,5 +1,5 @@
 // What needs the user, what runs and when it finishes, and what is stuck: one picture for the
-// sidebar status line, the goal strip under lead and Chief titles, and the home "Now" card.
+// Tasks page and Dashboard.
 // Pure, so tests can build it from fixtures; server.ts gathers the inputs.
 //
 // Use plain words and no internal ids. Show a finish time only when
@@ -9,26 +9,23 @@
 // proves right now, else nothing.
 import { z } from "zod";
 import type { Goal, Task, Watch } from "./contract";
-import { activityWaits } from "./activity-waits";
+import { activity, lastActivityAt, STALL_MS, type Answerer, type PendingStep, type Work } from "./activity";
 import { approvalQuestionText, withoutIds } from "./ui/plain";
-import { midTurn, turnState } from "./ui/attention-words";
+import { decideRow, midTurn, STALLED_TOOLTIP, turnState } from "./ui/attention-words";
 
 export const attentionJobSchema = z.object({
   /** For opening the job on the board; never shown. */
   taskId: z.string(),
-  /** Concise task title for compact surfaces like the Now card. */
+  /** Concise task title for compact surfaces. */
   title: z.string().optional(),
   /** The job in the user's words. */
   text: z.string(),
-  member: z.string().nullable(),
   startedAt: z.number().nullable(),
   /** Computed finish (src/eta.ts), still ahead; null: no estimate, already past, or the job waits on something. */
   expectedAt: z.number().nullable(),
   /** Measured finish range shown in place of expectedAt (src/eta.ts); null with expectedAt. */
   lowAt: z.number().nullable().optional(),
   highAt: z.number().nullable().optional(),
-  /** Running longer than the median of its similar jobs. */
-  pastMedian: z.boolean(),
   /** A watched step past its ETA, or a job longer than every similar one with no recent activity: stuck. */
   overdue: z.boolean(),
   /** The temporary blocker pausing the job, in a few plain words; null: planned work is running. */
@@ -57,7 +54,6 @@ export const attentionStuckSchema = z.object({
   key: z.string(),
   kind: z.enum(["update-late", "past-usual", "blocked", "errored"]),
   text: z.string(),
-  threadId: z.string().nullable(),
   taskId: z.string().nullable(),
   goalKey: z.string().nullable(),
 });
@@ -69,33 +65,19 @@ export type AttentionState = (typeof ATTENTION_STATES)[number];
 
 export const attentionFinishedGoalSchema = z.object({
   key: z.string(),
-  title: z.string(),
-  leadTitle: z.string(),
-  leadThreadId: z.string(),
-  finishedAt: z.number(),
-  note: z.string().nullable(),
 });
 export type AttentionFinishedGoal = z.infer<typeof attentionFinishedGoalSchema>;
 
 export const attentionGoalSchema = z.object({
   key: z.string(),
-  /** Short goal name for the board, in the user's words. */
-  title: z.string(),
   /** The lead conversation's name (e.g. search-v2.1), the user's term for the goal. */
   leadTitle: z.string(),
-  leadThreadId: z.string().nullable(),
   state: z.enum(ATTENTION_STATES),
   /** The state from the goal's jobs alone, before the lead's own turn is counted. */
   jobsState: z.enum(ATTENTION_STATES).optional(),
   /** The lead's conversation is mid-turn (bb shows its spinner). */
   threadActive: z.boolean().optional().default(false),
-  threadUpdatedAt: z.number().nullable(),
   running: z.array(attentionJobSchema),
-  /** Soonest computed finish among running jobs. */
-  nextResultAt: z.number().nullable(),
-  /** When every job that is not waiting is expected done; null when any has no estimate or all wait. */
-  doneAt: z.number().nullable(),
-  lastUpdateAt: z.number().nullable(),
   /** The lead's next update deadline; null when no update is due (nothing running, waiting on the user, or on hold). */
   nextUpdateAt: z.number().nullable(),
   /** How late the lead's update is, in ms (0 when on time). */
@@ -103,52 +85,30 @@ export const attentionGoalSchema = z.object({
   hold: z.string().nullable(),
   leadWaitReason: z.string().nullable(),
   askCount: z.number(),
-  stuckCount: z.number(),
 });
 export type AttentionGoal = z.infer<typeof attentionGoalSchema>;
 
-export const attentionDoneSchema = z.object({
-  taskId: z.string(),
-  title: z.string(),
-  member: z.string().nullable(),
-  finishedAt: z.number(),
-  goalTitle: z.string().nullable(),
-});
-export type AttentionDone = z.infer<typeof attentionDoneSchema>;
-
 export const attentionSchema = z.object({
   now: z.number(),
+  /** Changes with everything that can change the picture; set by the server. */
+  version: z.string().optional(),
+  /** Time left until an imminent change, measured when serving this response. */
+  refreshInMs: z.number().optional(),
   chief: z.object({
-    threadId: z.string().nullable(),
     state: z.enum(ATTENTION_STATES),
     /** The state from team jobs alone, before the Chief's own turn is counted. */
     jobsState: z.enum(ATTENTION_STATES).optional(),
-    /** The Chief's conversation is mid-turn (bb shows its spinner). */
-    threadActive: z.boolean().optional().default(false),
-    threadUpdatedAt: z.number().nullable(),
-    askCount: z.number(),
     /** Jobs that belong to no open goal. */
     running: z.array(attentionJobSchema),
   }),
   goals: z.array(attentionGoalSchema),
   finishedGoals: z.array(attentionFinishedGoalSchema).optional().default([]),
-  /** Board activity only. The sidebar adds the live conversation status. */
-  sidebar: z.object({
-    desks: z.array(z.object({ threadId: z.string(), taskIds: z.array(z.string()) })),
-    extra: z.array(z.object({
-      goalKey: z.string().nullable(), taskId: z.string(),
-      state: z.enum(["needs you", "stuck", "running", "waiting"]),
-    })),
-  }),
-  /** Job and reviewer threads stay blank. */
-  excludedThreadIds: z.array(z.string()).optional().default([]),
   asks: z.array(attentionAskSchema),
   stuck: z.array(attentionStuckSchema),
+  /** Jobs the board still has as running while nothing works on them: they read "Idle". */
+  idleTaskIds: z.array(z.string()).optional().default([]),
   runningCount: z.number(),
   waitingCount: z.number(),
-  nextResultAt: z.number().nullable(),
-  recentDone: z.array(attentionDoneSchema).optional().default([]),
-  doneLast24hCount: z.number().optional().default(0),
 });
 export type Attention = z.infer<typeof attentionSchema>;
 
@@ -156,39 +116,49 @@ export type Attention = z.infer<typeof attentionSchema>;
 
 export interface ProgressInput {
   id: number;
-  lastUpdateAt: number | null;
   nextDueAt: number;
   /** An update is due only while a job runs that waits on no one but the team. */
   active: boolean | number;
 }
-export interface EstimateInput { expectedAt: number | null; lowAt?: number | null; highAt?: number | null; pastMedian: boolean; basis: string }
+export interface EstimateInput { expectedAt: number | null; lowAt?: number | null; highAt?: number | null; pastMedian: boolean; basis: string; longestAt?: number | null }
 export interface AttentionInput {
   now: number;
   chiefThreadId: string | null;
   /** bb thread status of the Chief and each lead conversation, by thread id. */
   threadStatus: Record<string, string | null>;
-  threadUpdatedAt: Record<string, number>;
+  threadUpdatedAt?: Record<string, number>;
   goals: Goal[];
   progress: ProgressInput[];
   /** Open jobs (kind task); running ones get an estimate. */
   tasks: Task[];
-  /** Optional completed tasks (last 24 h) for compact "Done recently" surfaces. */
+  /** Optional completed tasks (last 24 h) for activity inference. */
   doneTasks?: Task[];
-  desks: { handle: string; threadId: string }[];
   reviews: { task: Task; queued: boolean }[];
-  /** Job and reviewer threads stay blank. */
-  excludedThreadIds?: string[];
   estimate: (t: Task) => EstimateInput;
   /** Each running job's conversation: bb status and last activity time, by task id. */
-  jobActivity?: Record<string, { status: string | null; at: number | null; pending: boolean }>;
+  jobActivity?: Record<string, { status: string | null; at: number | null }>;
   /** Pending approvals already put to the user, with the displayed question. */
   approvals: { id: number; taskId: string | null; createdAt: number; question: { text: string; threadId: string } }[];
   watches: Watch[];
   maxParallel: (assignee: string | null) => number;
-  pendingSteps: { jobs: Set<string>; threads: Set<string> };
+  pendingSteps: PendingStep[];
+  /** The critic's desk, whose status is in threadStatus: it checks proposals and signs off goals. */
+  criticThreadId?: string | null;
+  /** Conversations at rest whose queued message will start a turn. */
+  queuedThreadIds?: string[];
+  /** When the dispatcher could first have started each queued job or review, by task id. */
+  startableSince?: Record<string, number>;
+  /** The dispatcher is starting jobs, one after another, right now. */
+  dispatcherBusy?: boolean;
+  /** Who must answer the question each running job asked, by task id. */
+  answerers?: Record<string, Answerer>;
+  /** When each conversation's last turn ended, for the short grace in activity.ts. */
+  turnEndedAt?: Record<string, number>;
+  /** When each job last changed hands (created, new status, verdict or agent), for the same grace. */
+  jobChangedAt?: Record<string, number>;
   /** Reviewed questions shown to the user and not answered since. */
   decisions: { id: number; threadId: string; taskId: string | null; text: string; shownAt: number }[];
-  concerns: { id: number; taskId: string | null; about: string; text: string; forUser: boolean; status: string; createdAt: number }[];
+  concerns: { id: number; taskId: string | null; text: string; forUser: boolean; status: string; createdAt: number }[];
 }
 
 /** The job in the user's words: the plain intro the lead gave it, else its title. */
@@ -196,8 +166,6 @@ export function jobText(t: Pick<Task, "userIntro" | "title">): string {
   return withoutIds((t.userIntro ?? t.title).trim()).replace(/[.;:]+$/, "") || withoutIds(t.title).replace(/[.;:]+$/, "") || t.title;
 }
 
-/** A job longer than any similar one counts as stuck only after this long with no activity. */
-export const STALL_MS = 60 * 60_000;
 const WORKER_FAILED_RE = /^The (?:worker|reviewer) thread failed:/i;
 const REVIEWER_STUCK_RE = /^(?:Could not start its reviewer:|Reviewer stopped without `bb (?:bbot|team) review`\.|Its reviewer thread was (?:archived|deleted) before a verdict\.|The reviewer thread failed:)/i;
 const EXPLICIT_STOP_RE = /^Agent stopped by request$/;
@@ -242,24 +210,47 @@ export function buildAttention(input: AttentionInput): Attention {
   asks.sort((a, b) => a.since - b.since);
 
   // ---- running jobs with computed finish times
-  const { job: waitFor, activeWatch } = activityWaits(input);
-  const watchOverdueJobs = new Set<string>();
+  const work = activity(input);
+  const pendingJobs = new Set(input.pendingSteps.map((s) => s.jobId).filter((id): id is string => id !== null));
+  const watchOverdueJobs = new Map<string, { lateMs: number; quietMs: number; label: string | null; kind: Watch["kind"] | null }>();
+  const unansweredJobs = new Set<string>();
+  const watchKindWords: Record<Watch["kind"], string> = {
+    slurm: "a test run",
+    pipeline: "a build pipeline",
+    job: "a build pipeline",
+    mr: "a merge request",
+    files: "a file it waits for",
+    command: "a watched step",
+    task: "another task",
+  };
+  const isPlainWatchLabel = (s: string) =>
+    Boolean(s) &&
+    !/[/\\~*!#]|https?:\/\/|\b\d{4,}\b|\b[A-Z0-9]+_[A-Z0-9_]+\b/.test(s) &&
+    !/^(?:slurm|pipeline|job|mr|files?|command|task)\b/i.test(s);
+  const watchStuckWords = (lateMs: number, quietMs: number, label: string | null, kind: Watch["kind"] | null) => {
+    const candidate = label ? withoutIds(label.split("·")[0] ?? label).trim() : "";
+    const subject = isPlainWatchLabel(candidate) ? `watch for ${candidate}` : (kind ? watchKindWords[kind] : "a watched step");
+    return quietMs < 365 * 24 * 3600_000
+      ? `${subject} is ${span(lateMs)} past its estimate with no activity for ${span(quietMs)}`
+      : `${subject} is ${span(lateMs)} past its estimate with no recent activity`;
+  };
   const jobOf = (t: Task): AttentionJob => {
     const e = t.status === "running" ? input.estimate(t) : null;
     const common = {
       taskId: t.id,
       title: withoutIds(t.title === t.id ? t.title.replace(/-/g, " ") : t.title),
       text: jobText(t),
-      member: t.assignee,
       startedAt: t.startedAt,
-      // A blocked job's reason, so the goal can say what it waits on (activity-waits.ts sets waitingOn).
+      // A blocked job's reason, so the goal can say what it waits on (activity.ts decides waitingOn).
       blocker: t.heldBy && t.status === "needs_you" ? withoutIds(t.attention ?? "").trim() || null : null,
     };
-    const internal = input.pendingSteps.jobs.has(t.id);
-    const waitingOn = waitFor(t);
-    const watchOverdue = Boolean(activeWatch(t.id, null)?.overdue);
-    if (watchOverdue) watchOverdueJobs.add(t.id);
-    if (!e) return { ...common, waitingOn, expectedAt: null, overdue: watchOverdue, pastMedian: false };
+    const internal = pendingJobs.has(t.id);
+    const state = work.job(t);
+    const waitingOn = state === "waiting" ? "a temporary blocker" : null;
+    const wInfo = work.watch(t.id, null);
+    const watchOverdue = Boolean(wInfo?.overdue);
+    if (watchOverdue && wInfo) watchOverdueJobs.set(t.id, { lateMs: wInfo.lateMs, quietMs: wInfo.quietMs, label: wInfo.label, kind: wInfo.kind });
+    if (!e) return { ...common, waitingOn, expectedAt: null, overdue: watchOverdue };
     const hasSimilar = e.basis === "similar";
     const expectedAt = hasSimilar ? e.expectedAt : null;
     const pastMedian = hasSimilar && e.pastMedian;
@@ -274,17 +265,19 @@ export function buildAttention(input: AttentionInput): Attention {
     const exhausted = t.reviewRounds === 0 && !hasWatch && !userWait && pastMedian && expectedAt === null;
     // No finish time for a job that waits on something (its own watcher's guess is not a finish),
     // or one past its usual time: it has missed its estimate, and a rolled-forward time is a guess.
-    const shownAt = !hasWatch && !userWait && !pastMedian && expectedAt !== null && expectedAt > now ? expectedAt : null;
+    const shownAt = !hasWatch && !userWait && state === "running" && !pastMedian && expectedAt !== null && expectedAt > now ? expectedAt : null;
     const live = input.jobActivity?.[t.id];
     const working = live?.status === "active" || live?.status === "starting";
-    const lastActivity = Math.max(t.updatedAt, t.startedAt ?? 0, live?.at ?? 0);
-    const overdue = watchOverdue || (exhausted && !working && now - lastActivity >= STALL_MS);
+    const lastActivity = lastActivityAt(t, input);
+    const pastUsual = exhausted && !working && now - lastActivity >= STALL_MS;
+    // Red only for its late answer: a job past its usual time or its watched step is red anyway.
+    if (state === "stalled" && !watchOverdue && !pastUsual) unansweredJobs.add(t.id);
+    const overdue = watchOverdue || state === "stalled" || pastUsual;
     return {
       ...common,
       expectedAt: shownAt,
       lowAt: shownAt !== null ? e.lowAt ?? null : null,
       highAt: shownAt !== null ? e.highAt ?? null : null,
-      pastMedian,
       overdue,
       waitingOn: askKind === "approval" ? "an approval" : askKind ? "a decision" : waitingOn,
       blocker: askKind ? null : common.blocker,
@@ -294,76 +287,61 @@ export function buildAttention(input: AttentionInput): Attention {
     t.kind === "task" &&
     ((t.status === "needs_you" && WORKER_FAILED_RE.test(t.attention ?? "")) ||
       ((t.status === "running" || t.status === "review") && input.jobActivity?.[t.id]?.status === "error"));
-  // Count each phase once across the sidebar, strips and Now, including a
+  // Count each phase once, including a
   // review that continues after the worker has marked a job done.
   const reviewing = new Set(input.reviews.map(({ task }) => task.id));
-  const processing = (g: Goal) => Boolean(
-    (g.leadThreadId && input.pendingSteps.threads.has(g.leadThreadId)) ||
-    (g.planTaskId && (input.pendingSteps.jobs.has(g.planTaskId) || reviewing.has(g.planTaskId))));
-  // An unstarted dependent (Ready with unresolved prerequisites, or Backlog) is planned only while
-  // its prerequisites are active. Ordinary slot-queued Ready jobs (no unresolved prerequisites)
-  // stay active; inactive dependents alone must not hide a temporary blocker or a user's hold.
-  const isActiveWork = (t: Task, seen = new Set<string>()): boolean => {
-    if (taskFailed(t) || seen.has(t.id)) return false;
-    if (t.status === "running") return true;
-    if (reviewing.has(t.id) && !asks.some((a) => a.taskId === t.id)) return true;
-    if (t.status === "needs_you") return input.pendingSteps.jobs.has(t.id);
-    if (t.status === "ready" && t.blockedBy.length === 0) return true;
-    if ((t.status === "ready" || t.status === "backlog") && t.blockedBy.length > 0) {
-      const next = new Set(seen).add(t.id);
-      return t.blockedBy.every((id) => {
-        const dependency = taskById.get(id);
-        return dependency ? isActiveWork(dependency, next) : false;
-      });
-    }
-    return false;
-  };
-  const running = [...input.tasks, ...input.reviews.map((r) => r.task).filter((t) => t.status === "done")]
-    .filter((t) => t.kind === "task" && !taskFailed(t) && (
-      isActiveWork(t) ||
-      (t.status === "needs_you" && Boolean(t.heldBy) && !t.awaitingFollowUp && !REVIEWER_STUCK_RE.test(t.attention ?? ""))));
-  const jobsFor = (key: string | null) => running.filter((t) => goalKey(t.goalId) === key).map(jobOf)
+  const openWork = [...input.tasks, ...input.reviews.map((r) => r.task).filter((t) => t.status === "done")]
+    .filter((t) => t.kind === "task" && !taskFailed(t) && !(reviewing.has(t.id) && asks.some((a) => a.taskId === t.id)));
+  // A blocked job is listed with what it waits on, unless its owner must act on it (see `stuck`).
+  const listsBlock = (t: Task) => pendingJobs.has(t.id) || (Boolean(t.heldBy) && !t.awaitingFollowUp && !REVIEWER_STUCK_RE.test(t.attention ?? ""));
+  // Which jobs the picture lists: those running, blocked or stalled by activity.ts. A job at rest is
+  // left out, and one not started that only waits for a blocked job is left to that job's own line.
+  const running = openWork.map((t) => ({ t, state: work.job(t), line: jobOf(t) }))
+    .filter(({ t, state, line }) => line.overdue || (t.status === "needs_you" ? listsBlock(t) && state !== "idle" : state === "running" || (t.status === "running" && state === "waiting")));
+  const listed = new Set(running.map(({ t }) => t.id));
+  const idleTaskIds = openWork.filter((t) => t.status === "running" && !listed.has(t.id)).map((t) => t.id);
+  const waitsOnBlock = (key: string | null) => openWork.some((t) => goalKey(t.goalId) === key &&
+    (t.status !== "needs_you" || listsBlock(t)) && work.job(t) === "waiting");
+  const jobsFor = (key: string | null) => running.filter(({ t }) => goalKey(t.goalId) === key).map(({ line }) => line)
     .sort((a, b) => (a.expectedAt ?? Infinity) - (b.expectedAt ?? Infinity) || (a.startedAt ?? 0) - (b.startedAt ?? 0));
-  const soonest = (jobs: AttentionJob[]) => {
-    const at = jobs.map((j) => j.expectedAt).filter((x): x is number => x !== null);
-    return at.length ? Math.min(...at) : null;
-  };
-  const latest = (jobs: AttentionJob[]) => {
-    const active = jobs.filter((j) => j.waitingOn === null);
-    return active.length && active.every((j) => j.expectedAt !== null) ? Math.max(...active.map((j) => j.expectedAt as number)) : null;
-  };
-  const allWaiting = (jobs: AttentionJob[]) => jobs.length > 0 && jobs.every((j) => j.waitingOn !== null);
-
   // ---- stuck: late lead updates, jobs past their usual time with no finish, errored conversations
   const stuck: AttentionStuck[] = [];
-  // A failed start or silent stop is also visible in Now. An explicit
-  // stop, a hand-off, or a question in review is not a failed start.
-  const stalledReviews = new Set<string>();
+  // An explicit stop, a hand-off, or a question in review is not a failed start.
   for (const t of input.tasks) {
-    if (t.kind !== "task" || t.status !== "needs_you" || input.pendingSteps.jobs.has(t.id) ||
+    if (t.kind !== "task" || t.status !== "needs_you" || pendingJobs.has(t.id) ||
         asks.some((a) => a.taskId === t.id)) continue;
     const reason = t.attention ?? "";
-    if (REVIEWER_STUCK_RE.test(reason)) stalledReviews.add(t.id);
-    else if (!t.awaitingFollowUp && (t.heldBy || EXPLICIT_STOP_RE.test(reason))) continue;
+    if (!REVIEWER_STUCK_RE.test(reason) && !t.awaitingFollowUp && (t.heldBy || EXPLICIT_STOP_RE.test(reason))) continue;
     if (taskFailed(t)) continue;
     const key = goalKey(t.goalId);
     const lead = open.find((g) => g.id === t.goalId)?.leadTitle;
+    const detail = withoutIds(reason).trim();
     stuck.push({
-      key: `blocked-${t.id}`, kind: "blocked", goalKey: key, taskId: t.id, threadId: t.threadId,
-      text: `${lead ? lead + ": " : ""}${jobText(t)} is blocked`,
+      key: `blocked-${t.id}`, kind: "blocked", goalKey: key, taskId: t.id,
+      text: `${lead ? lead + ": " : ""}${jobText(t)} is blocked${detail ? ` — ${detail}` : ""}`,
     });
   }
+  // An unanswered question or sign-off past its reminder time turns its row red only when nothing
+  // else in the row moves and the goal is neither held by the user nor waiting on something its lead
+  // recorded; the job's own card is judged on that job alone (its `overdue`).
+  const jobsMove = (front: Work, jobs: AttentionJob[]) => front === "running" || jobs.some((j) => j.waitingOn === null && !j.overdue);
+  const rowMoves = (threadId: string | null, front: Work, jobs: AttentionJob[]) =>
+    midTurn(threadId ? input.threadStatus[threadId] : null) || jobsMove(front, jobs);
   const errored = (threadId: string | null) => !!threadId && input.threadStatus[threadId] === "error";
   if (errored(chiefThreadId))
-    stuck.push({ key: "chief-error", kind: "errored", text: "The Chief's conversation stopped with an error", threadId: chiefThreadId, taskId: null, goalKey: null });
+    stuck.push({ key: "chief-error", kind: "errored", text: "The Chief's conversation stopped with an error", taskId: null, goalKey: null });
 
   const goals: AttentionGoal[] = open.filter((g) => g.leadThreadId).map((g) => {
     const key = `g${g.id}`;
     const p = input.progress.find((r) => r.id === g.id);
     const jobs = jobsFor(key);
-    const watch = activeWatch(g.planTaskId, g.leadThreadId);
-    if (watch?.overdue)
-      stuck.push({ key: `${key}-watch-overdue`, kind: "past-usual", text: `${g.leadTitle}: its watched step is past the expected time`, threadId: g.leadThreadId, taskId: g.planTaskId, goalKey: key });
+    const front = work.front(g, g.leadThreadId);
+    const leadWatch = work.watch(g.planTaskId, g.leadThreadId);
+    if (leadWatch?.overdue)
+      stuck.push({ key: `${key}-watch-overdue`, kind: "past-usual", text: `${g.leadTitle}: ${watchStuckWords(leadWatch.lateMs, leadWatch.quietMs, leadWatch.label, leadWatch.kind)}`, taskId: g.planTaskId, goalKey: key });
+    const lateCounts = !g.userHoldReason && !g.leadWaitReason && !rowMoves(g.leadThreadId, front, jobs);
+    if (front === "stalled" && lateCounts)
+      stuck.push({ key: `${key}-signoff-late`, kind: "past-usual", text: `${g.leadTitle}: ${STALLED_TOOLTIP}`, taskId: g.planTaskId, goalKey: key });
     // A question put to the user in the lead's conversation (a shown decision or approval) means the
     // goal waits on the user: no update is due, so it shows "needs you", never "update late".
     // progress.ts counts only job-level questions, so a goal-level one would otherwise read as late.
@@ -371,156 +349,147 @@ export function buildAttention(input: AttentionInput): Attention {
     const nextUpdateAt = p && p.active && !waitsOnUser ? p.nextDueAt : null;
     const updateLateMs = nextUpdateAt !== null && nextUpdateAt <= now ? now - nextUpdateAt : 0;
     if (errored(g.leadThreadId))
-      stuck.push({ key: `${key}-error`, kind: "errored", text: `${g.leadTitle}: its conversation stopped with an error`, threadId: g.leadThreadId, taskId: null, goalKey: key });
+      stuck.push({ key: `${key}-error`, kind: "errored", text: `${g.leadTitle}: its conversation stopped with an error`, taskId: null, goalKey: key });
     if (updateLateMs > 0)
-      stuck.push({ key: `${key}-late`, kind: "update-late", text: `${g.leadTitle}: update ${span(updateLateMs)} late`, threadId: g.leadThreadId, taskId: null, goalKey: key });
-    for (const j of jobs.filter((x) => x.overdue))
-      stuck.push({ key: `${key}-${j.taskId}`, kind: "past-usual", text: watchOverdueJobs.has(j.taskId)
-        ? `${g.leadTitle}: ${j.text} has a watched step past its expected time`
-        : `${g.leadTitle}: ${j.text} has run ${span(now - (j.startedAt ?? now))}, longer than any similar job, with no recent activity`, threadId: null, taskId: j.taskId, goalKey: key });
+      stuck.push({ key: `${key}-late`, kind: "update-late", text: `${g.leadTitle}: update ${span(updateLateMs)} late`, taskId: null, goalKey: key });
+    for (const j of jobs.filter((x) => x.overdue && (lateCounts || !unansweredJobs.has(x.taskId)))) {
+      const wLate = watchOverdueJobs.get(j.taskId);
+      stuck.push({ key: `${key}-${j.taskId}`, kind: "past-usual", text: wLate
+        ? `${g.leadTitle}: ${j.text} — ${watchStuckWords(wLate.lateMs, wLate.quietMs, wLate.label, wLate.kind)}`
+        : unansweredJobs.has(j.taskId) ? `${g.leadTitle}: ${j.text}: ${STALLED_TOOLTIP}`
+        : `${g.leadTitle}: ${j.text} has run ${span(now - (j.startedAt ?? now))}, longer than any similar job, with no recent activity`, taskId: j.taskId, goalKey: key });
+    }
     for (const t of input.tasks)
       if (goalKey(t.goalId) === key && taskFailed(t))
-        stuck.push({ key: `${key}-err-${t.id}`, kind: "errored", text: `${g.leadTitle}: ${jobText(t)} stopped with an error`, threadId: t.threadId, taskId: t.id, goalKey: key });
+        stuck.push({ key: `${key}-err-${t.id}`, kind: "errored", text: `${g.leadTitle}: ${jobText(t)} stopped with an error`, taskId: t.id, goalKey: key });
     const askCount = asks.filter((a) => a.goalKey === key).length;
-    const stuckCount = stuck.filter((s) => s.goalKey === key).length;
     const hasFailed = errored(g.leadThreadId) || stuck.some((s) => s.goalKey === key && s.kind === "errored");
     const hasStalled = updateLateMs > 0 || stuck.some((s) => s.goalKey === key && (s.kind === "past-usual" || s.kind === "blocked"));
-    const jobsState: AttentionState = askCount ? "needs-you"
-      : hasFailed ? "failed"
-        : hasStalled ? "stalled"
-          : processing(g) || watch || (jobs.length && !allWaiting(jobs)) ? "running"
-            : allWaiting(jobs) || (g.leadWaitReason && !g.userHoldReason) ? "waiting"
-              : "idle";
+    const jobsState = decideRow({
+      needsYou: askCount > 0,
+      failed: hasFailed,
+      stalled: hasStalled,
+      running: jobsMove(front, jobs),
+      waiting: front === "waiting" || waitsOnBlock(key) || Boolean(g.leadWaitReason && !g.userHoldReason),
+    });
     const threadActive = midTurn(g.leadThreadId ? input.threadStatus[g.leadThreadId] : null);
     const state = turnState(jobsState, threadActive);
     return {
       key,
       jobsState,
       threadActive,
-      threadUpdatedAt: g.leadThreadId ? input.threadUpdatedAt[g.leadThreadId] ?? null : null,
-      title: withoutIds(g.title ?? g.leadTitle),
       leadTitle: g.leadTitle,
-      leadThreadId: g.leadThreadId,
       state,
       running: jobs,
-      nextResultAt: soonest(jobs),
-      doneAt: latest(jobs),
-      lastUpdateAt: p?.lastUpdateAt ?? null,
       nextUpdateAt,
       updateLateMs,
       hold: g.userHoldReason ? withoutIds(g.userHoldReason) : null,
       leadWaitReason: g.leadWaitReason ? withoutIds(g.leadWaitReason) : null,
       askCount,
-      stuckCount,
     };
   });
 
   const otherJobs = jobsFor(null);
-  for (const j of otherJobs.filter((x) => x.overdue))
-    stuck.push({ key: `other-${j.taskId}`, kind: "past-usual", text: watchOverdueJobs.has(j.taskId)
-      ? `${j.text} has a watched step past its expected time`
-      : `${j.text} has run ${span(now - (j.startedAt ?? now))}, longer than any similar job, with no recent activity`, threadId: null, taskId: j.taskId, goalKey: null });
+  const chiefFront = work.front(null, chiefThreadId);
+  const chiefMoving = rowMoves(chiefThreadId, chiefFront, otherJobs);
+  for (const j of otherJobs.filter((x) => x.overdue && !(chiefMoving && unansweredJobs.has(x.taskId)))) {
+    const wLate = watchOverdueJobs.get(j.taskId);
+    stuck.push({ key: `other-${j.taskId}`, kind: "past-usual", text: wLate
+      ? `${j.text} — ${watchStuckWords(wLate.lateMs, wLate.quietMs, wLate.label, wLate.kind)}`
+      : unansweredJobs.has(j.taskId) ? `${j.text}: ${STALLED_TOOLTIP}`
+      : `${j.text} has run ${span(now - (j.startedAt ?? now))}, longer than any similar job, with no recent activity`, taskId: j.taskId, goalKey: null });
+  }
   for (const t of input.tasks)
     if (goalKey(t.goalId) === null && taskFailed(t))
-      stuck.push({ key: `other-err-${t.id}`, kind: "errored", text: `${jobText(t)} stopped with an error`, threadId: t.threadId, taskId: t.id, goalKey: null });
+      stuck.push({ key: `other-err-${t.id}`, kind: "errored", text: `${jobText(t)} stopped with an error`, taskId: t.id, goalKey: null });
 
-  const chiefWatch = activeWatch(null, chiefThreadId);
+  const chiefWatch = work.watch(null, chiefThreadId);
   if (chiefWatch?.overdue)
-    stuck.push({ key: "chief-watch-overdue", kind: "past-usual", text: "The Chief's watched step is past its expected time", threadId: chiefThreadId, taskId: null, goalKey: null });
-  const chiefAsks = asks.filter((a) => a.goalKey === null).length;
+    stuck.push({ key: "chief-watch-overdue", kind: "past-usual", text: `The Chief: ${watchStuckWords(chiefWatch.lateMs, chiefWatch.quietMs, chiefWatch.label, chiefWatch.kind)}`, taskId: null, goalKey: null });
+  const chiefAsks = asks.some((a) => a.goalKey === null);
   const chiefFailed = errored(chiefThreadId) || stuck.some((s) => s.goalKey === null && s.kind === "errored");
   const chiefStalled = stuck.some((s) => s.goalKey === null && (s.kind === "past-usual" || s.kind === "blocked"));
-  const chiefProcessing = chiefThreadId && input.pendingSteps.threads.has(chiefThreadId);
-  const chiefJobsState: AttentionState = chiefAsks ? "needs-you"
-    : chiefFailed ? "failed"
-      : chiefStalled ? "stalled"
-        : chiefProcessing || chiefWatch || (otherJobs.length && !allWaiting(otherJobs)) ? "running"
-          : allWaiting(otherJobs) ? "waiting"
-            : "idle";
+  const chiefJobsState = decideRow({
+    needsYou: chiefAsks,
+    failed: chiefFailed,
+    stalled: chiefStalled,
+    running: jobsMove(chiefFront, otherJobs),
+    waiting: chiefFront === "waiting" || waitsOnBlock(null),
+  });
   const chiefActive = midTurn(chiefThreadId ? input.threadStatus[chiefThreadId] : null);
   const finishedByLead = new Map<string, AttentionFinishedGoal>();
   for (const g of [...input.goals].filter((x) => x.status === "met" && x.leadThreadId).sort((a, b) => b.id - a.id)) {
     const tid = g.leadThreadId as string;
     if (tid === chiefThreadId || byLead.has(tid) || finishedByLead.has(tid)) continue;
-    finishedByLead.set(tid, {
-      key: `g${g.id}`,
-      title: withoutIds(g.title ?? g.leadTitle),
-      leadTitle: g.leadTitle,
-      leadThreadId: tid,
-      finishedAt: g.updatedAt,
-      note: g.note ? withoutIds(g.note) : null,
-    });
+    finishedByLead.set(tid, { key: `g${g.id}` });
   }
   const finishedGoals = [...finishedByLead.values()];
-  const isFront = (tid: string) => tid === chiefThreadId || byLead.has(tid) || finishedByLead.has(tid);
-  const excludedSet = new Set<string>();
-  for (const tid of input.excludedThreadIds ?? []) if (tid && !isFront(tid)) excludedSet.add(tid);
-  for (const t of input.tasks) {
-    if (t.kind !== "task") continue;
-    if (t.threadId && !isFront(t.threadId)) excludedSet.add(t.threadId);
-    if (t.reviewerThreadId && !isFront(t.reviewerThreadId)) excludedSet.add(t.reviewerThreadId);
-  }
-  const excludedThreadIds = [...excludedSet];
-
-  // Provider questions and errors on reviews after delivery.
-  const extra: Attention["sidebar"]["extra"] = [];
-  const add = (t: Task, state: typeof extra[number]["state"]) =>
-    extra.push({ goalKey: goalKey(t.goalId), taskId: t.id, state });
-  for (const t of input.tasks) {
-    if (t.kind !== "task") continue;
-    if (t.status === "running" && input.jobActivity?.[t.id]?.pending) add(t, "needs you");
-  }
-  for (const { task } of input.reviews) {
-    const live = input.jobActivity?.[task.id];
-    if (live?.pending) add(task, "needs you");
-    else if (live?.status === "error") add(task, "stuck");
-  }
-  const desks = input.desks.map(({ handle, threadId }) => {
-    const ids = new Set(input.tasks.filter((t) => t.assignee === handle).map((t) => t.id));
-    if (handle === "critic") for (const id of stalledReviews) ids.add(id);
-    for (const { task } of input.reviews) {
-      if (task.assignee === handle || (handle === "critic" && (task.kind === "goal" || task.reviewMode !== "human"))) ids.add(task.id);
-    }
-    return { threadId, taskIds: [...ids] };
-  });
 
   const allJobs = [...goals.flatMap((g) => g.running), ...otherJobs];
   const counted = allJobs.filter((j) => !j.overdue && !asks.some((a) => a.taskId === j.taskId));
   const waitingCount = counted.filter((j) => j.waitingOn !== null).length;
-  const doneSource = input.doneTasks ?? input.tasks.filter((t) => t.kind === "task" && t.status === "done");
-  const recent24h = doneSource
-    .filter((t) => t.kind === "task" && t.status === "done" && t.finishedAt != null && now - t.finishedAt < 24 * 3600_000)
-    .sort((a, b) => (b.finishedAt ?? 0) - (a.finishedAt ?? 0));
-  const goalTitleById = new Map(input.goals.map((g) => [g.id, withoutIds(g.leadTitle || g.title || "")]));
-  const recentDone: AttentionDone[] = recent24h.slice(0, 3).map((t) => ({
-    taskId: t.id,
-    title: withoutIds(t.title === t.id ? t.title.replace(/-/g, " ") : t.title),
-    member: t.assignee,
-    finishedAt: t.finishedAt as number,
-    goalTitle: t.goalId != null ? (goalTitleById.get(t.goalId) ?? null) : null,
-  }));
   return {
     now,
     chief: {
-      threadId: chiefThreadId,
       state: turnState(chiefJobsState, chiefActive),
       jobsState: chiefJobsState,
-      threadActive: chiefActive,
-      threadUpdatedAt: chiefThreadId ? input.threadUpdatedAt[chiefThreadId] ?? null : null,
-      askCount: chiefAsks,
       running: otherJobs,
     },
     goals,
     finishedGoals,
-    sidebar: { desks, extra },
-    excludedThreadIds,
     asks,
     stuck,
+    idleTaskIds,
     runningCount: counted.length - waitingCount,
     waitingCount,
-    nextResultAt: soonest(allJobs),
-    recentDone,
-    doneLast24hCount: recent24h.length,
+  };
+}
+
+/** What could not be read and was never known, by conversation: its state, its queue. */
+export interface Unknown { threads: Set<string>; queues: Set<string> }
+
+/**
+ * The picture when some reads failed. It is built with everything unknown at rest and once more with it
+ * at work; a goal or job card that differs between the two is not known now and is omitted. The rest,
+ * and every question to the user the board knows, shows as usual.
+ */
+export function buildPicture(input: AttentionInput, unknown: Unknown): Attention {
+  if (!unknown.threads.size && !unknown.queues.size) return buildAttention(input);
+  const jobs = [...input.tasks, ...input.reviews.map((r) => r.task)].filter((t) => t.kind === "task");
+  const guess = (busy: boolean) => {
+    const status = busy ? "active" : "idle";
+    const jobActivity = { ...input.jobActivity };
+    for (const t of jobs) {
+      const id = t.status === "running" ? t.threadId : t.reviewerThreadId;
+      const live = jobActivity[t.id];
+      if (id && live) jobActivity[t.id] = { ...live, status: unknown.threads.has(id) ? status : live.status };
+    }
+    return buildAttention({
+      ...input,
+      jobActivity,
+      threadStatus: { ...input.threadStatus, ...Object.fromEntries([...unknown.threads].map((id) => [id, status])) },
+      queuedThreadIds: [...(input.queuedThreadIds ?? []), ...(busy ? unknown.queues : [])],
+    });
+  };
+  const rest = guess(false), busy = guess(true);
+  const rowWord = (a: Attention, key: string | null) => {
+    const owner = key === null ? a.chief : a.goals.find((g) => g.key === key);
+    return owner?.state === "needs-you" ? owner.state : JSON.stringify([owner?.state, owner?.jobsState]);
+  };
+  const jobWord = (a: Attention, id: string) => {
+    const job = [...a.goals.flatMap((g) => g.running), ...a.chief.running].find((j) => j.taskId === id);
+    return JSON.stringify([job && [job.overdue, job.waitingOn], a.idleTaskIds.includes(id), a.stuck.filter((s) => s.taskId === id).map((s) => s.kind)]);
+  };
+  const blankGoals = new Set(rest.goals.map((g) => g.key).filter((key) => rowWord(rest, key) !== rowWord(busy, key)));
+  const blankChief = rowWord(rest, null) !== rowWord(busy, null);
+  const blankJobs = new Set(jobs.map((t) => t.id).filter((id) => jobWord(rest, id) !== jobWord(busy, id)));
+  const known = (list: AttentionJob[]) => list.filter((j) => !blankJobs.has(j.taskId));
+  return {
+    ...rest,
+    chief: { ...rest.chief, running: known(rest.chief.running), ...(blankChief ? { state: "idle", jobsState: "idle" } as const : {}) },
+    goals: rest.goals.filter((g) => !blankGoals.has(g.key)).map((g) => ({ ...g, running: known(g.running) })),
+    stuck: rest.stuck.filter((s) => busy.stuck.some((x) => x.key === s.key)),
+    idleTaskIds: rest.idleTaskIds.filter((id) => !blankJobs.has(id)),
   };
 }
 

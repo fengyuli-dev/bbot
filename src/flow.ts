@@ -6,7 +6,6 @@ import type { FlowHistory } from "./flow-history";
 import type {
   FlowCategory,
   FlowCoordination,
-  FlowCurrentWait,
   FlowEdge,
   FlowEfficiency,
   FlowEventKind,
@@ -19,7 +18,7 @@ import type {
 } from "./flow-schema";
 import { buildDesign } from "./design";
 import { modelLabel, providerLabel } from "./ui/model-label";
-import { plainWait, plainWithGoals, withoutGpuHours, withoutIds } from "./ui/plain";
+import { plainWithGoals, withoutGpuHours, withoutIds } from "./ui/plain";
 
 export const FLOW_ROLE_LABEL: Record<FlowRole, string> = {
   user: "You",
@@ -59,6 +58,7 @@ export interface FlowEvent {
 }
 
 export interface FlowBuildOptions {
+  titles?: ReadonlyMap<string, string>;
   windowHours?: FlowWindowHours | number;
   now?: number;
   providers?: readonly { id: string; name: string }[];
@@ -78,7 +78,6 @@ interface GoalRow {
   status: string;
   plan_task_id: string | null;
   office_thread_id: string | null;
-  user_hold_reason: string | null;
   created_at: number;
 }
 
@@ -91,16 +90,9 @@ interface TaskRow {
   goal_id: number | null;
   parent_id: string | null;
   requester: string | null;
-  harness: string | null;
-  worker_harness: string | null;
-  level: string | null;
   thread_id: string | null;
   waiting_for: string | null;
-  waiting_since: number | null;
-  attention: string | null;
   created_at: number;
-  updated_at: number;
-  started_at: number | null;
   finished_at: number | null;
 }
 
@@ -109,23 +101,6 @@ interface HarnessRow {
   provider_id: string;
   model: string | null;
   reasoning_level: string | null;
-}
-
-interface SpecialistRow {
-  handle: string;
-  name: string;
-  enabled: number;
-  harness: string | null;
-  desk_thread_id: string | null;
-}
-
-interface WatchRow {
-  id: string;
-  label: string;
-  task_id: string | null;
-  phase: string;
-  state: string | null;
-  created_at: number;
 }
 
 interface FeedRow {
@@ -200,10 +175,6 @@ function overlapSets(ta: ReadonlySet<string>, tb: ReadonlySet<string>): { shared
   let shared = 0;
   for (const w of small) if (big.has(w)) shared++;
   return { shared, containment: shared / small.size };
-}
-
-export function lexicalOverlap(a: string, b: string): { shared: number; containment: number } {
-  return overlapSets(contentTokens(a), contentTokens(b));
 }
 
 /** True when text is a direct decision, grant, handover, or review request rather than pure forwarding. */
@@ -538,6 +509,28 @@ export function extractWindowFlow(
   }
 
   const events = userMessages(db, since, until, threadToGoalId, goalsById, context.history);
+  type EventInput = Omit<FlowEvent, "sourceTable" | "promptThreadId" | "relayVia" | "relayOrigin" | "isRelay" | "isAutoChurn" | "text"> &
+    Partial<Pick<FlowEvent, "isRelay" | "isAutoChurn" | "text">>;
+  const emit = (sourceTable: FlowEvent["sourceTable"], event: EventInput) => {
+    events.push({
+      at: event.at,
+      from: event.from,
+      to: event.to,
+      fromEntity: event.fromEntity,
+      toEntity: event.toEntity,
+      kind: event.kind,
+      category: event.category,
+      isRelay: event.isRelay ?? false,
+      isAutoChurn: event.isAutoChurn ?? false,
+      actorLabel: event.actorLabel,
+      targetLabel: event.targetLabel,
+      rawText: event.rawText,
+      text: event.text ?? "",
+      taskId: event.taskId,
+      taskTitle: event.taskTitle,
+      sourceTable,
+    });
+  };
 
   const taskGoalRole = (taskId: string | null): { role: FlowRole; entity: string; label: string; title: string | null } => {
     const t = taskId ? tasksById.get(taskId) : undefined;
@@ -577,7 +570,7 @@ export function extractWindowFlow(
       const explicitRelay = (from === "chief" || from === "leads" || from === "desks") && hasExplicitRelayText(target.body);
       const kind: FlowEventKind = isAutomation ? "automation" : explicitRelay ? "relay" : "ask";
       const category: FlowCategory = explicitRelay ? "relay" : isCritic ? "oversight" : "direct";
-      events.push({
+      emit("feed", {
         at: row.at,
         from,
         to: target.role,
@@ -586,20 +579,17 @@ export function extractWindowFlow(
         kind,
         category,
         isRelay: explicitRelay,
-        isAutoChurn: false,
         actorLabel,
         targetLabel: target.label,
         rawText: target.body,
-        text: "",
         taskId: row.task_id,
         taskTitle,
-        sourceTable: "feed",
       });
     } else if (row.kind === "report") {
       const dest = taskGoalRole(row.task_id);
       const to = dest.role === from ? "chief" : dest.role;
       const toEntity = to === "chief" ? "chief" : dest.entity;
-      events.push({
+      emit("feed", {
         at: row.at,
         from,
         to,
@@ -607,19 +597,15 @@ export function extractWindowFlow(
         toEntity,
         kind: "report",
         category: "direct",
-        isRelay: false,
-        isAutoChurn: false,
         actorLabel,
         targetLabel: to === "chief" ? "Chief" : dest.label,
         rawText: row.text,
-        text: "",
         taskId: row.task_id,
         taskTitle,
-        sourceTable: "feed",
       });
     } else if (row.kind === "brief") {
       const actualFrom: FlowRole = from === "board" ? "chief" : from;
-      events.push({
+      emit("feed", {
         at: row.at,
         from: actualFrom,
         to: "user",
@@ -627,15 +613,12 @@ export function extractWindowFlow(
         toEntity: "user",
         kind: "brief",
         category: "direct",
-        isRelay: false,
-        isAutoChurn: false,
         actorLabel: from === "board" ? "Chief" : actorLabel,
         targetLabel: "You",
         rawText: row.text,
         text: "Delivered update to you",
         taskId: row.task_id,
         taskTitle,
-        sourceTable: "feed",
       });
     } else if (row.kind === "concern") {
       let to: FlowRole = "chief";
@@ -662,7 +645,7 @@ export function extractWindowFlow(
         toEntity = `task:${row.task_id}`;
         targetLabel = taskTitle ?? "Job worker";
       }
-      events.push({
+      emit("feed", {
         at: row.at,
         from: "critic",
         to,
@@ -670,19 +653,15 @@ export function extractWindowFlow(
         toEntity,
         kind: "concern",
         category: "oversight",
-        isRelay: false,
-        isAutoChurn: false,
         actorLabel: "@critic",
         targetLabel,
         rawText: row.text,
-        text: "",
         taskId: row.task_id,
         taskTitle,
-        sourceTable: "feed",
       });
     } else if (row.kind === "broadcast") {
       const isAuto = from === "board";
-      events.push({
+      emit("feed", {
         at: row.at,
         from,
         to: "desks",
@@ -690,18 +669,15 @@ export function extractWindowFlow(
         toEntity: "desks",
         kind: isAuto ? "notice" : "ask",
         category: isAuto ? "auto_churn" : "direct",
-        isRelay: false,
         isAutoChurn: isAuto,
         actorLabel,
         targetLabel: "All member desks",
         rawText: row.text,
-        text: "",
         taskId: row.task_id,
         taskTitle,
-        sourceTable: "feed",
       });
     } else if (from === "automations" && (row.kind === "harness" || row.kind === "goal" || row.kind === "team")) {
-      events.push({
+      emit("feed", {
         at: row.at,
         from: "automations",
         to: "chief",
@@ -709,19 +685,15 @@ export function extractWindowFlow(
         toEntity: "chief",
         kind: "automation",
         category: "direct",
-        isRelay: false,
-        isAutoChurn: false,
         actorLabel: "Automation",
         targetLabel: "Chief",
         rawText: row.text,
-        text: "",
         taskId: row.task_id,
         taskTitle,
-        sourceTable: "feed",
       });
     } else if (from === "board" && (row.kind === "team" || row.kind === "desk" || row.kind === "chief" || row.kind === "question")) {
       const cleanHandle = row.handle?.replace(/^@/, "").toLowerCase();
-      events.push({
+      emit("feed", {
         at: row.at,
         from: "board",
         to: cleanHandle ? "desks" : "chief",
@@ -729,15 +701,12 @@ export function extractWindowFlow(
         toEntity: cleanHandle ? `@${cleanHandle}` : "chief",
         kind: "notice",
         category: "auto_churn",
-        isRelay: false,
         isAutoChurn: true,
         actorLabel: "Board",
         targetLabel: cleanHandle ? `@${cleanHandle}` : "Chief",
         rawText: row.text,
-        text: "",
         taskId: row.task_id,
         taskTitle,
-        sourceTable: "feed",
       });
     }
   }
@@ -751,7 +720,7 @@ export function extractWindowFlow(
     const actorLabel = plainActorLabel(row.actor, from, tasksById, goalsById);
 
     if (row.kind === "waiting" || row.kind === "watch") {
-      events.push({
+      emit("task_activity", {
         at: row.at,
         from: "board",
         to: "workers",
@@ -759,18 +728,15 @@ export function extractWindowFlow(
         toEntity: `task:${row.task_id}`,
         kind: "watch",
         category: "auto_churn",
-        isRelay: false,
         isAutoChurn: true,
         actorLabel: row.kind === "watch" ? "Watcher" : "Board",
         targetLabel: taskTitle ?? "Job worker",
         rawText: row.text,
-        text: "",
         taskId: row.task_id,
         taskTitle,
-        sourceTable: "task_activity",
       });
     } else if (row.kind === "eta" || row.kind === "queued" || row.kind === "level" || (row.kind === "status" && from === "board")) {
-      events.push({
+      emit("task_activity", {
         at: row.at,
         from: "board",
         to: dest.role,
@@ -778,19 +744,16 @@ export function extractWindowFlow(
         toEntity: dest.entity,
         kind: "notice",
         category: "auto_churn",
-        isRelay: false,
         isAutoChurn: true,
         actorLabel: "Board",
         targetLabel: dest.label,
         rawText: row.text,
-        text: "",
         taskId: row.task_id,
         taskTitle,
-        sourceTable: "task_activity",
       });
     } else if (row.kind === "reply") {
       const explicitRelay = (from === "chief" || from === "leads" || from === "desks") && hasExplicitRelayText(row.text);
-      events.push({
+      emit("task_activity", {
         at: row.at,
         from,
         to: "workers",
@@ -799,19 +762,16 @@ export function extractWindowFlow(
         kind: explicitRelay ? "relay" : "reply",
         category: explicitRelay ? "relay" : "direct",
         isRelay: explicitRelay,
-        isAutoChurn: false,
         actorLabel,
         targetLabel: taskTitle ?? "Job worker",
         rawText: row.text,
-        text: "",
         taskId: row.task_id,
         taskTitle,
-        sourceTable: "task_activity",
       });
     } else if (row.kind === "relayed") {
       // `kind = 'relayed'` records the Chief/lead's user-facing briefing on a job, not inter-agent pure relaying.
       const actualFrom: FlowRole = from === "board" ? "chief" : from;
-      events.push({
+      emit("task_activity", {
         at: row.at,
         from: actualFrom,
         to: "user",
@@ -819,15 +779,12 @@ export function extractWindowFlow(
         toEntity: "user",
         kind: "brief",
         category: "direct",
-        isRelay: false,
-        isAutoChurn: false,
         actorLabel: from === "board" ? "Chief" : actorLabel,
         targetLabel: "You",
         rawText: row.text,
         text: taskTitle ? `Briefed you on ${taskTitle}` : "Briefed you on this job",
         taskId: row.task_id,
         taskTitle,
-        sourceTable: "task_activity",
       });
     } else if (row.kind === "ask") {
       const target = parseAskTarget(row.text, null, goalsById);
@@ -838,7 +795,7 @@ export function extractWindowFlow(
         continue;
       }
       const explicitRelay = (actualFrom === "chief" || actualFrom === "leads" || actualFrom === "desks") && hasExplicitRelayText(target.body);
-      events.push({
+      emit("task_activity", {
         at: row.at,
         from: actualFrom,
         to: target.role,
@@ -847,19 +804,16 @@ export function extractWindowFlow(
         kind: actualFrom === "automations" ? "automation" : explicitRelay ? "relay" : "ask",
         category: explicitRelay ? "relay" : target.role === "critic" ? "oversight" : "direct",
         isRelay: explicitRelay,
-        isAutoChurn: false,
         actorLabel: actualFrom === "automations" ? "Automation" : taskTitle ?? actorLabel,
         targetLabel: target.label,
         rawText: target.body,
-        text: "",
         taskId: row.task_id,
         taskTitle,
-        sourceTable: "task_activity",
       });
     } else if (row.kind === "review") {
       const verdict = classifyReviewVerdict(row.actor, row.text);
       if (verdict === "system") {
-        events.push({
+        emit("task_activity", {
           at: row.at,
           from: "board",
           to: dest.role,
@@ -867,19 +821,16 @@ export function extractWindowFlow(
           toEntity: dest.entity,
           kind: "notice",
           category: "auto_churn",
-          isRelay: false,
           isAutoChurn: true,
           actorLabel: "Board",
           targetLabel: dest.label,
           rawText: row.text,
-          text: "",
           taskId: row.task_id,
           taskTitle,
-          sourceTable: "task_activity",
         });
       } else {
         const approved = verdict === "approved";
-        events.push({
+        emit("task_activity", {
           at: row.at,
           from: "critic",
           to: approved ? dest.role : "workers",
@@ -887,21 +838,17 @@ export function extractWindowFlow(
           toEntity: approved ? dest.entity : `task:${row.task_id}`,
           kind: "review",
           category: "oversight",
-          isRelay: false,
-          isAutoChurn: false,
           actorLabel: "@critic",
           targetLabel: approved ? dest.label : (taskTitle ?? "Job worker"),
           rawText: row.text,
-          text: "",
           taskId: row.task_id,
           taskTitle,
-          sourceTable: "task_activity",
         });
       }
     } else if (row.kind === "done") {
       const actualFrom: FlowRole = from === "board" ? "workers" : from;
       const to = dest.role === actualFrom ? "chief" : dest.role;
-      events.push({
+      emit("task_activity", {
         at: row.at,
         from: actualFrom,
         to,
@@ -909,18 +856,14 @@ export function extractWindowFlow(
         toEntity: to === "chief" ? "chief" : dest.entity,
         kind: "report",
         category: "direct",
-        isRelay: false,
-        isAutoChurn: false,
         actorLabel: taskTitle ?? actorLabel,
         targetLabel: to === "chief" ? "Chief" : dest.label,
         rawText: row.text,
-        text: "",
         taskId: row.task_id,
         taskTitle,
-        sourceTable: "task_activity",
       });
     } else if (row.kind === "created" && from !== "board") {
-      events.push({
+      emit("task_activity", {
         at: row.at,
         from,
         to: "workers",
@@ -928,15 +871,12 @@ export function extractWindowFlow(
         toEntity: `task:${row.task_id}`,
         kind: "create",
         category: "direct",
-        isRelay: false,
-        isAutoChurn: false,
         actorLabel,
         targetLabel: taskTitle ?? "Job worker",
         rawText: row.text,
         text: taskTitle ? `Started ${taskTitle}` : "",
         taskId: row.task_id,
         taskTitle,
-        sourceTable: "task_activity",
       });
     }
   }
@@ -949,7 +889,7 @@ export function extractWindowFlow(
     const cleanAction = sanitizeText(row.action, goalRefs);
     if (row.created_at >= since && row.created_at < until) {
       if (reqRole !== "leads" && reqRole !== "chief") {
-        events.push({
+        emit("approvals", {
           at: row.created_at,
           from: reqRole,
           to: dest.role,
@@ -957,20 +897,17 @@ export function extractWindowFlow(
           toEntity: dest.entity,
           kind: "approval",
           category: "oversight",
-          isRelay: false,
-          isAutoChurn: false,
           actorLabel: plainActorLabel(row.requester, reqRole, tasksById, goalsById),
           targetLabel: dest.label,
           rawText: row.action,
           text: `Requested approval: ${cleanAction}`,
           taskId: row.task_id,
           taskTitle: dest.title,
-          sourceTable: "approvals",
         });
       }
       const askFrom: FlowRole = reqRole === "chief" || reqRole === "leads" ? reqRole : dest.role;
       const askFromEntity = reqRole === "chief" || reqRole === "leads" ? reqEntity : dest.entity;
-      events.push({
+      emit("approvals", {
         at: row.created_at,
         from: askFrom,
         to: "user",
@@ -978,15 +915,12 @@ export function extractWindowFlow(
         toEntity: "user",
         kind: "approval",
         category: "oversight",
-        isRelay: false,
-        isAutoChurn: false,
         actorLabel: askFrom === "chief" ? "Chief" : dest.label,
         targetLabel: "You",
         rawText: row.action,
         text: `Asked for approval: ${cleanAction}`,
         taskId: row.task_id,
         taskTitle: dest.title,
-        sourceTable: "approvals",
       });
     }
     if (row.decided_at && row.decided_at >= since && row.decided_at < until && (row.status === "granted" || row.status === "denied")) {
@@ -998,7 +932,7 @@ export function extractWindowFlow(
           : row.decided_by && deciderRole === "leads"
             ? resolveActorEntity(row.decided_by, "leads", row.task_id, tasksById, threadToGoalId)
             : dest.entity;
-      events.push({
+      emit("approvals", {
         at: row.decided_at,
         from: "user",
         to: toRole,
@@ -1006,15 +940,12 @@ export function extractWindowFlow(
         toEntity,
         kind: "approval",
         category: "oversight",
-        isRelay: false,
-        isAutoChurn: false,
         actorLabel: "You",
         targetLabel: toRole === "chief" ? "Chief" : dest.label,
         rawText: row.action,
         text: `${row.status === "granted" ? "Approved" : "Declined"}: ${cleanAction}`,
         taskId: row.task_id,
         taskTitle: dest.title,
-        sourceTable: "approvals",
       });
     }
   }
@@ -1186,7 +1117,6 @@ export function extractWindowFlow(
     .sort((a, b) => b.count - a.count)
     .slice(0, 6)
     .map((c) => ({
-      path: c.path,
       label: c.path.map((r) => FLOW_ROLE_LABEL[r]).join(" → "),
       count: c.count,
     }));
@@ -1222,43 +1152,35 @@ export function buildFlowMap(db: Database, opts: FlowBuildOptions = {}): FlowMap
 
   // Shared reference tables
   const goals = db
-    .prepare("SELECT id, title, lead_title, text, status, plan_task_id, office_thread_id, user_hold_reason, created_at FROM goals ORDER BY id DESC")
+    .prepare("SELECT id, title, lead_title, text, status, plan_task_id, office_thread_id, created_at FROM goals ORDER BY id DESC")
     .all() as GoalRow[];
   const goalsById = new Map(goals.map((g) => [g.id, g]));
-  const goalRefs = goals.map((g) => ({ id: g.id, title: g.title, leadTitle: g.lead_title, text: g.text }));
-
   const tasks = db
     .prepare(
-      "SELECT id, kind, title, status, assignee, goal_id, parent_id, requester, harness, worker_harness, level, thread_id, waiting_for, waiting_since, attention, created_at, updated_at, started_at, finished_at FROM tasks",
+      "SELECT id, kind, title, status, assignee, goal_id, parent_id, requester, thread_id, waiting_for, created_at, finished_at FROM tasks",
     )
     .all() as TaskRow[];
   const tasksById = new Map(tasks.map((t) => [t.id, t]));
+
+  for (const g of goals) {
+    if (g.status === "open") g.title = opts.titles?.get(`g${g.id}`) ?? g.title;
+    const plan = g.plan_task_id && tasksById.get(g.plan_task_id);
+    if (plan && g.title) plan.title = g.title;
+  }
+  const goalRefs = goals.map((g) => ({ id: g.id, title: g.title, leadTitle: g.lead_title, text: g.text }));
 
   const harnesses = db
     .prepare("SELECT name, provider_id, model, reasoning_level FROM harnesses")
     .all() as HarnessRow[];
   const harnessesByName = new Map(harnesses.map((h) => [h.name, h]));
 
-  const roleRows = db.prepare("SELECT role, harness FROM role_harness").all() as { role: string; harness: string | null }[];
-  const roleHarness = new Map(roleRows.map((r) => [r.role, r.harness]));
-
-  const stringRows = db
-    .prepare("SELECT key, value FROM strings WHERE key IN ('chiefThreadId', 'level:hard', 'level:light', 'level:standard')")
-    .all() as { key: string; value: string }[];
-  const strings = new Map(stringRows.map((s) => [s.key, s.value]));
-
   const specialists = db
-    .prepare("SELECT handle, name, enabled, harness, desk_thread_id FROM specialists WHERE enabled = 1 ORDER BY handle ASC")
-    .all() as SpecialistRow[];
-
-  const activeWatches = db
-    .prepare("SELECT id, label, task_id, phase, state, created_at FROM watches WHERE phase IN ('pending', 'watching')")
-    .all() as WatchRow[];
-  const watchesByTask = new Map<string, WatchRow[]>();
-  for (const w of activeWatches) {
-    if (!w.task_id) continue;
-    watchesByTask.set(w.task_id, [...(watchesByTask.get(w.task_id) ?? []), w]);
-  }
+    .prepare("SELECT handle FROM specialists WHERE enabled = 1 ORDER BY handle ASC")
+    .all() as { handle: string }[];
+  const watchesByTask = new Set(
+    (db.prepare("SELECT task_id FROM watches WHERE phase IN ('pending', 'watching') AND task_id IS NOT NULL")
+      .all() as { task_id: string }[]).map((w) => w.task_id),
+  );
 
   // Extract current & previous window flows using the exact same definitions
   const ctx = { goals, goalsById, tasks, tasksById, history: opts.history };
@@ -1325,7 +1247,6 @@ export function buildFlowMap(db: Database, opts: FlowBuildOptions = {}): FlowMap
           kind: ev.kind,
           category: ev.category,
           isRelay: ev.isRelay,
-          isAutoChurn: ev.isAutoChurn,
           actorLabel: ev.actorLabel,
           targetLabel: ev.targetLabel,
           text: ev.text || sanitizeText(ev.rawText, goalRefs),
@@ -1349,24 +1270,13 @@ export function buildFlowMap(db: Database, opts: FlowBuildOptions = {}): FlowMap
     .sort((a, b) => b.total - a.total);
 
   // Build hierarchy snapshot
-  const defaultHarness = roleHarness.get("user-facing") ?? roleHarness.get("default") ?? null;
-  const chiefHarnessName = roleHarness.get("chief") ?? defaultHarness;
-  const leadDefaultHarness = roleHarness.get("leads") ?? defaultHarness;
-  const deskDefaultHarness = roleHarness.get("desks") ?? defaultHarness;
-
-  const chiefInboxRow = db
-    .prepare("SELECT count(*) AS cnt FROM chief_inbox WHERE recipient = 'chief'")
-    .get() as { cnt: number };
-
   const activeJobs = tasks.filter(
     (t) => t.kind === "task" && (t.status === "running" || t.status === "review" || t.status === "needs_you"),
   );
 
   const openGoals = goals.filter((g) => g.status === "open");
   const hierarchyGoals = openGoals.map((g) => {
-    const planTask = g.plan_task_id ? tasksById.get(g.plan_task_id) : undefined;
     const goalTasks = activeJobs.filter((t) => t.goal_id === g.id);
-    const runningCount = goalTasks.filter((t) => t.status === "running").length;
     const reviewCount = goalTasks.filter((t) => t.status === "review").length;
     const waitingCount = goalTasks.filter(
       (t) => (t.status === "running" && watchesByTask.has(t.id)) || (t.status === "needs_you" && Boolean(t.waiting_for)),
@@ -1381,71 +1291,21 @@ export function buildFlowMap(db: Database, opts: FlowBuildOptions = {}): FlowMap
           : waitingCount > 0
             ? "waiting"
             : "idle";
-    const hName = planTask?.worker_harness ?? planTask?.harness ?? leadDefaultHarness;
-    return {
-      id: g.id,
-      title: cleanGoalName(g),
-      leadThreadId: planTask?.thread_id ?? g.office_thread_id ?? null,
-      harnessLabel: formatHarness(hName, harnessesByName, providers),
-      status,
-      runningCount,
-      reviewCount,
-      waitingCount,
-      holdReason: g.user_hold_reason ? sanitizeText(g.user_hold_reason, goalRefs, 90) : null,
-    };
+    return { status };
   });
 
-  const hierarchyDesks = specialists.map((s) => {
-    const jobs = activeJobs
-      .filter((t) => (t.assignee ?? "").replace(/^@/, "").toLowerCase() === s.handle.toLowerCase())
-      .map((t) => {
-        const g = t.goal_id != null ? goalsById.get(t.goal_id) : undefined;
-        const tWatches = watchesByTask.get(t.id) ?? [];
-        const rawWait = t.waiting_for
-          ? `Waiting on ${plainWithGoals(t.waiting_for, goalRefs)}`
-          : tWatches.length
-            ? plainWait(tWatches[0]?.label)
-            : null;
-        const hName =
-          t.worker_harness ??
-          t.harness ??
-          (t.level ? strings.get(`level:${t.level}`) : null) ??
-          s.harness ??
-          strings.get("level:standard") ??
-          defaultHarness;
-        return {
-          id: t.id,
-          title: withoutIds(t.title),
-          goalTitle: g ? cleanGoalName(g) : "Other work",
-          status: t.status as "running" | "review" | "needs_you",
-          waitingOn: rawWait,
-          harnessLabel: formatHarness(hName, harnessesByName, providers),
-          threadId: t.thread_id,
-        };
-      });
-    return {
-      handle: s.handle,
-      name: s.name,
-      deskThreadId: s.desk_thread_id,
-      harnessLabel: formatHarness(s.harness ?? deskDefaultHarness, harnessesByName, providers),
-      runningJobs: jobs,
-    };
-  });
-
-  const autoEventsInWindow = cur.events.filter((e) => e.from !== e.to && (e.from === "automations" || e.to === "automations")).length;
+  const hierarchyDesks = specialists.map((s) => ({
+    runningJobs: activeJobs.filter((t) => (t.assignee ?? "").replace(/^@/, "").toLowerCase() === s.handle.toLowerCase()).length,
+  }));
 
   const hierarchy: FlowHierarchy = {
     chief: {
-      threadId: strings.get("chiefThreadId") ?? null,
-      harnessLabel: formatHarness(chiefHarnessName, harnessesByName, providers),
       runningDirectJobs: activeJobs.filter((t) => t.goal_id == null).length,
-      inboxCount: chiefInboxRow.cnt,
     },
     goals: hierarchyGoals,
     desks: hierarchyDesks,
     automations: {
       activeCount: opts.activeAutomations ?? 0,
-      eventsInWindow: autoEventsInWindow,
     },
   };
 
@@ -1459,13 +1319,10 @@ export function buildFlowMap(db: Database, opts: FlowBuildOptions = {}): FlowMap
 
   const efficiency: FlowEfficiency = {
     finishedJobs: cur.finishedJobs,
-    prevFinishedJobs: prev.finishedJobs,
     agentMessages: cur.agentMessages,
-    prevAgentMessages: prev.agentMessages,
     messagesPerFinishedJob: rate(cur.agentMessages, cur.finishedJobs),
     prevMessagesPerFinishedJob: rate(prev.agentMessages, prev.finishedJobs),
     relayMessages: cur.relayMessages,
-    prevRelayMessages: prev.relayMessages,
     relaySharePct: pct(cur.relayMessages, cur.agentMessages),
     prevRelaySharePct: prev.agentMessages > 0 ? pct(prev.relayMessages, prev.agentMessages) : null,
     avgHopsUserToWorker: cur.avgHopsUserToWorker,
@@ -1473,173 +1330,16 @@ export function buildFlowMap(db: Database, opts: FlowBuildOptions = {}): FlowMap
     medianHopsUserToWorker: cur.medianHopsUserToWorker,
     hopBreakdown: cur.hopBreakdown,
     autoChurnEvents: cur.autoChurnEvents,
-    prevAutoChurnEvents: prev.autoChurnEvents,
     autoChurnSharePct: pct(cur.autoChurnEvents, cur.agentMessages + cur.autoChurnEvents),
     prevAutoChurnSharePct:
       prev.agentMessages + prev.autoChurnEvents > 0
         ? pct(prev.autoChurnEvents, prev.agentMessages + prev.autoChurnEvents)
         : null,
-    autoChurnPerFinishedJob: rate(cur.autoChurnEvents, cur.finishedJobs),
-    prevAutoChurnPerFinishedJob: rate(prev.autoChurnEvents, prev.finishedJobs),
     hiddenTeamTurns: hiddenRow.turns,
     hiddenTeamThreads: hiddenRow.threads,
   };
 
-  // Coordination paths: job lifecycle, approvals flow, current waits
-  const windowTasks = tasks.filter((t) => t.kind === "task");
-  const createdInWindow = windowTasks.filter((t) => t.created_at >= windowStart && t.created_at < now).length;
-  const startedInWindow = windowTasks.filter((t) => t.started_at != null && t.started_at >= windowStart && t.started_at < now).length;
-  const finishedWindowTasks = windowTasks.filter(
-    (t) => t.status === "done" && t.finished_at != null && t.finished_at >= windowStart && t.finished_at < now,
-  );
-  const startWaits = windowTasks
-    .filter((t) => t.started_at != null && t.started_at >= t.created_at && t.started_at >= windowStart && t.started_at < now)
-    .map((t) => (t.started_at as number) - t.created_at);
-  const runDurations = finishedWindowTasks
-    .filter((t) => t.started_at != null && t.finished_at != null && (t.finished_at as number) >= (t.started_at as number))
-    .map((t) => (t.finished_at as number) - (t.started_at as number));
-
-  const reviewRows = db
-    .prepare("SELECT task_id, actor, text FROM task_activity WHERE kind = 'review' AND at >= ? AND at < ?")
-    .all(windowStart, now) as { task_id: string; actor: string; text: string }[];
-  const reviewedTaskIds = new Set<string>();
-  let reviewApprovals = 0;
-  let reviewChangesRequested = 0;
-  for (const r of reviewRows) {
-    const verdict = classifyReviewVerdict(r.actor, r.text);
-    if (verdict === "approved") {
-      reviewApprovals++;
-      reviewedTaskIds.add(r.task_id);
-    } else if (verdict === "changes") {
-      reviewChangesRequested++;
-      reviewedTaskIds.add(r.task_id);
-    }
-  }
-
-  const allApprovals = db
-    .prepare("SELECT id, requester, task_id, action, status, decided_by, created_at, decided_at FROM approvals ORDER BY id DESC")
-    .all() as ApprovalRow[];
-  const pendingApprovals = allApprovals.filter((a) => a.status === "pending");
-  const requestedInWindow = allApprovals.filter((a) => a.created_at >= windowStart && a.created_at < now).length;
-  const decidedWindow = allApprovals.filter((a) => a.decided_at != null && a.decided_at >= windowStart && a.decided_at < now);
-  const grantedInWindow = decidedWindow.filter((a) => a.status === "granted").length;
-  const deniedInWindow = decidedWindow.filter((a) => a.status === "denied").length;
-  const withdrawnInWindow = decidedWindow.filter((a) => a.status === "withdrawn").length;
-  const decisionDurations = decidedWindow
-    .filter((a) => (a.status === "granted" || a.status === "denied") && a.decided_at != null && a.decided_at >= a.created_at)
-    .map((a) => (a.decided_at as number) - a.created_at);
-
-  // Current waits / stalls
-  const deps = db.prepare("SELECT task_id, depends_on FROM task_deps").all() as { task_id: string; depends_on: string }[];
-  const openDepsByTask = new Map<string, string[]>();
-  for (const d of deps) {
-    const dep = tasksById.get(d.depends_on);
-    if (dep && dep.status !== "done") {
-      openDepsByTask.set(d.task_id, [...(openDepsByTask.get(d.task_id) ?? []), withoutIds(dep.title)]);
-    }
-  }
-
-  const currentWaits: FlowCurrentWait[] = [];
-  for (const t of windowTasks) {
-    if (!["running", "review", "needs_you", "ready"].includes(t.status)) continue;
-    const g = t.goal_id != null ? goalsById.get(t.goal_id) : undefined;
-    const goalTitle = g ? cleanGoalName(g) : "Other work";
-    const owner = t.assignee ? `@${t.assignee.replace(/^@/, "")}` : "Unassigned";
-    const tWatches = watchesByTask.get(t.id) ?? [];
-    const openDeps = openDepsByTask.get(t.id) ?? [];
-
-    if (t.status === "needs_you") {
-      const waitingOnTeam = Boolean(t.waiting_for);
-      const since = t.waiting_since ?? t.updated_at;
-      currentWaits.push({
-        taskId: t.id,
-        title: withoutIds(t.title),
-        goalTitle,
-        owner,
-        waitKind: waitingOnTeam ? "team" : "user",
-        waitingOn: waitingOnTeam
-          ? `Waiting on ${plainWithGoals(t.waiting_for as string, goalRefs)}`
-          : t.attention
-            ? sanitizeText(t.attention, goalRefs, 80)
-            : "Needs your decision",
-        since,
-        durationMs: Math.max(0, now - since),
-      });
-    } else if (t.status === "review") {
-      const since = t.updated_at;
-      currentWaits.push({
-        taskId: t.id,
-        title: withoutIds(t.title),
-        goalTitle,
-        owner,
-        waitKind: "review",
-        waitingOn: "Waiting for @critic review",
-        since,
-        durationMs: Math.max(0, now - since),
-      });
-    } else if (t.status === "running" && tWatches.length > 0) {
-      const w = tWatches[0] as WatchRow;
-      const since = w.created_at;
-      currentWaits.push({
-        taskId: t.id,
-        title: withoutIds(t.title),
-        goalTitle,
-        owner,
-        waitKind: "watcher",
-        waitingOn: `Waiting on ${plainWait(w.label) ?? "watch check"}`,
-        since,
-        durationMs: Math.max(0, now - since),
-      });
-    } else if (t.status === "ready") {
-      const since = t.updated_at;
-      currentWaits.push({
-        taskId: t.id,
-        title: withoutIds(t.title),
-        goalTitle,
-        owner,
-        waitKind: openDeps.length ? "dependency" : "queue",
-        waitingOn: openDeps.length ? `Waiting on ${openDeps[0]}` : `Queued for a free ${owner} slot`,
-        since,
-        durationMs: Math.max(0, now - since),
-      });
-    }
-  }
-  currentWaits.sort((a, b) => b.durationMs - a.durationMs);
-
   const coordination: FlowCoordination = {
-    jobLifecycle: {
-      createdInWindow,
-      startedInWindow,
-      reviewedInWindow: reviewedTaskIds.size,
-      finishedInWindow: cur.finishedJobs,
-      nowPlanned: windowTasks.filter((t) => t.status === "backlog" || t.status === "ready").length,
-      nowRunning: windowTasks.filter((t) => t.status === "running").length,
-      nowInReview: windowTasks.filter((t) => t.status === "review").length,
-      nowNeedsYou: windowTasks.filter((t) => t.status === "needs_you").length,
-      reviewApprovals,
-      reviewChangesRequested,
-      medianStartWaitMs: median(startWaits),
-      medianRunMs: median(runDurations),
-    },
-    approvalFlow: {
-      requestedInWindow,
-      pendingNow: pendingApprovals.length,
-      grantedInWindow,
-      deniedInWindow,
-      withdrawnInWindow,
-      medianDecisionMs: median(decisionDurations),
-      pendingItems: pendingApprovals.slice(0, 6).map((a) => {
-        const t = a.task_id ? tasksById.get(a.task_id) : undefined;
-        return {
-          requesterLabel: plainActorLabel(a.requester, parseActorRole(a.requester), tasksById, goalsById),
-          action: sanitizeText(a.action, goalRefs, 110),
-          taskId: a.task_id,
-          taskTitle: t ? withoutIds(t.title) : null,
-          createdAt: a.created_at,
-        };
-      }),
-    },
-    currentWaits,
     topRelayChains: cur.relayChains,
   };
 
@@ -1658,8 +1358,6 @@ export function buildFlowMap(db: Database, opts: FlowBuildOptions = {}): FlowMap
   return {
     now,
     windowHours,
-    windowStart,
-    prevWindowStart,
     hierarchy,
     efficiency,
     edges,

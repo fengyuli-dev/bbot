@@ -6,12 +6,6 @@ import { flowMapSchema } from "./flow-schema";
 import { siteRpcContract } from "./site-contract";
 import { z } from "zod";
 
-export const correctionSchema = z.object({
-  threadId: z.string(), rowId: z.string(), start: z.number().int().nonnegative(),
-  original: z.string(), replacement: z.string(), reason: z.string(),
-  correctedAt: z.number().int().nonnegative().max(8640000000000000),
-});
-
 // ---------------------------------------------------------------- board
 
 export const TASK_STATUSES = [
@@ -72,7 +66,6 @@ export const TASK_KINDS = ["task", "goal"] as const;
 
 export const threadStateSchema = z.object({
   id: z.string(),
-  title: z.string(),
   status: z.string(),
   archived: z.boolean(),
   updatedAt: z.number(),
@@ -168,7 +161,6 @@ export const taskSchema = z.object({
   childCount: z.number(),
   childDone: z.number(),
   activeWatches: z.number(),
-  overdueWatches: z.number().optional(),
   waitingOn: z.string().nullable(),
   /** The team member a held (Needs you) job waits on, e.g. "O-n's lead"; null when it waits on the user. */
   heldBy: z.string().nullable().optional(),
@@ -225,23 +217,6 @@ export const watchEventSchema = z.object({
 });
 export type WatchEvent = z.infer<typeof watchEventSchema>;
 
-// ---------------------------------------------------------------- agents view
-
-export const agentRowSchema = z.object({
-  threadId: z.string(),
-  title: z.string(),
-  status: z.string(),
-  providerId: z.string().nullable(),
-  updatedAt: z.number(),
-  createdAt: z.number(),
-  taskId: z.string().nullable(),
-  role: z.string().nullable(),
-  queued: z.number(),
-  parentThreadId: z.string().nullable(),
-});
-export type AgentRow = z.infer<typeof agentRowSchema>;
-
-
 // ---------------------------------------------------------------- team
 
 export const specialistSchema = z.object({
@@ -264,26 +239,6 @@ export const specialistSchema = z.object({
   skillPath: z.string().nullable(),
 });
 export type Specialist = z.infer<typeof specialistSchema>;
-
-const specialistInput = z.object({
-  handle: z.string().trim().min(2).max(25),
-  name: z.string().trim().min(1).max(60),
-  mission: z.string().trim().min(1).max(1000),
-  instructions: z.string().max(8000),
-  providerId: z.string().max(80).nullable(),
-  model: z.string().max(120).nullable(),
-  reviewMode: z.enum(REVIEW_MODES),
-  maxParallel: z.number().int().min(1).max(10),
-  enabled: z.boolean(),
-  harness: z.string().max(40).nullable(),
-});
-
-export const chiefSchema = z.object({
-  threadId: z.string().nullable(),
-  status: z.string().nullable(),
-  inbox: z.number(),
-});
-
 
 // ---------------------------------------------------------------- harnesses
 
@@ -316,12 +271,6 @@ export const approvalSchema = z.object({
   decidedAt: z.number().nullable(),
 });
 export type Approval = z.infer<typeof approvalSchema>;
-
-/** A pending approval with the latest displayed question the dashboard found unanswered. */
-const dashboardApprovalSchema = approvalSchema.extend({
-  question: z.object({ text: z.string(), threadId: z.string() }),
-});
-export type DashboardApproval = z.infer<typeof dashboardApprovalSchema>;
 
 // ---------------------------------------------------------------- critic
 
@@ -381,23 +330,6 @@ export const CRITIC_SIGNOFF = "Waiting for the critic's sign-off";
 
 // ---------------------------------------------------------------- team dashboard
 
-export const agentCardSchema = z.object({
-  handle: z.string(),
-  name: z.string(),
-  mission: z.string(),
-  enabled: z.boolean(),
-  harness: z.string().nullable(),
-  harnessLabel: z.string(),
-  threadId: z.string().nullable(),
-  threadStatus: z.string().nullable(),
-  lastActiveAt: z.number().nullable(),
-  focus: z.string().nullable(),
-  jobs: z.array(z.object({ id: z.string(), title: z.string(), status: z.enum(TASK_STATUSES) })),
-  pendingApprovals: z.number(),
-  memoryLines: z.number(),
-});
-export type AgentCard = z.infer<typeof agentCardSchema>;
-
 export const feedItemSchema = z.object({
   at: z.number(),
   actor: z.string(),
@@ -443,10 +375,6 @@ export const rpcContract = defineRpcContract({
       tasks: z.array(taskSchema),
       goals: z.array(goalSchema),
       links: z.array(linkSchema),
-      mapNodes: z.array(mapNodeSchema),
-      running: z.number(),
-      projectId: z.string().nullable(),
-      chief: chiefSchema,
     }),
   },
   task_get: {
@@ -458,10 +386,6 @@ export const rpcContract = defineRpcContract({
       children: z.array(taskSchema),
       threads: z.array(threadStateSchema),
     }),
-  },
-  task_forThread: {
-    input: z.object({ threadId: z.string() }),
-    output: z.object({ task: taskSchema.nullable(), role: z.string().nullable() }),
   },
   lead_quiet_state: {
     input: z.object({ threadId: z.string().nullable() }),
@@ -479,7 +403,6 @@ export const rpcContract = defineRpcContract({
       briefedRowIds: z.array(z.string()),
       answerSince: z.number(),
       releasedRows: z.array(z.string()),
-      corrections: z.array(correctionSchema),
     }),
   },
   task_create: {
@@ -490,62 +413,21 @@ export const rpcContract = defineRpcContract({
     input: taskInput.partial().extend({ id: z.string() }),
     output: taskSchema,
   },
-  task_move: {
-    input: z.object({
-      id: z.string(),
-      status: z.enum(TASK_STATUSES),
-      beforeId: z.string().nullable(),
-    }),
-    output: taskSchema,
-  },
-  task_start: { input: z.object({ id: z.string() }), output: taskSchema },
-  task_plan: { input: z.object({ id: z.string() }), output: taskSchema },
-  task_reply: {
-    input: z.object({ id: z.string(), text: z.string().trim().min(1).max(20_000) }),
-    output: taskSchema,
-  },
-  task_review: {
-    input: z.object({
-      id: z.string(),
-      verdict: z.enum(["approve", "changes"]),
-      notes: z.string().max(20_000).nullable(),
-    }),
-    output: taskSchema,
-  },
-  task_stop: { input: z.object({ id: z.string() }), output: taskSchema },
   task_delete: { input: z.object({ id: z.string() }), output: ok },
-  task_adopt: {
-    input: z.object({ threadId: z.string(), parentId: z.string().nullable() }),
-    output: taskSchema,
-  },
-  agents: {
-    input: z.object({ includeIdle: z.boolean() }),
-    output: z.object({ agents: z.array(agentRowSchema) }),
-  },
   team_list: { input: z.null(), output: z.object({ specialists: z.array(specialistSchema) }) },
-  team_save: { input: specialistInput, output: specialistSchema },
-  team_delete: { input: z.object({ handle: z.string() }), output: ok },
-  team_memory: { input: z.object({ handle: z.string(), memory: z.string().max(6000) }), output: specialistSchema },
   chief_open: { input: z.null(), output: z.object({ threadId: z.string() }) },
   desk_open: { input: z.object({ handle: z.string() }), output: z.object({ threadId: z.string() }) },
-  rule_add: { input: z.object({ text: z.string().trim().min(3).max(1000), urgent: z.boolean().optional() }), output: ok },
-  team_broadcast: { input: z.object({ text: z.string().trim().min(3).max(4000), urgent: z.boolean().optional() }), output: ok },
   dashboard: {
     input: z.null(),
     output: z.object({
-      chief: agentCardSchema,
-      agents: z.array(agentCardSchema),
-      approvals: z.array(dashboardApprovalSchema),
-      counts: z.record(z.string(), z.number()),
-      userReviews: z.number(),
-      goals: z.array(goalSchema),
       concerns: z.array(concernSchema),
     }),
   },
-  /** What needs the user, what runs and when it finishes, what is stuck (sidebar, goal strip, home card). */
+  /** What needs the user, what runs and when it finishes, what is stuck (Tasks, Dashboard). */
   attention: { input: z.null(), output: attentionSchema },
+  /** Which picture is current, without building it: open pages compare it with the one they show. Matches none while a read fails. */
+  attention_version: { input: z.null(), output: z.string() },
   feed: { input: z.object({ limit: z.number().int().min(10).max(500) }), output: z.object({ items: z.array(feedItemSchema) }) },
-  approvals_list: { input: z.object({ includeDecided: z.boolean() }), output: z.object({ approvals: z.array(approvalSchema) }) },
   approval_decide: {
     input: z.object({ id: z.number(), decision: z.enum(["granted", "denied"]), note: z.string().max(4000).nullable() }),
     output: approvalSchema,
@@ -560,13 +442,6 @@ export const rpcContract = defineRpcContract({
       pool: z.array(z.string()),
       roles: z.record(z.string(), z.string().nullable()),
       providers: z.array(z.object({ id: z.string(), name: z.string() })),
-      /** Health checks of the profiles jobs are drawn from (standard pool and light). */
-      health: z.record(z.string(), z.object({
-        status: z.enum(["unknown", "healthy", "unhealthy"]),
-        fails: z.number(),
-        lastProbeAt: z.number().nullable(),
-        lastError: z.string().nullable(),
-      })).optional(),
     }),
   },
   watches_list: {
@@ -593,7 +468,6 @@ export const rpcContract = defineRpcContract({
   },
   watch_check: { input: z.object({ id: z.string() }), output: watchSchema },
   watch_stop: { input: z.object({ id: z.string() }), output: watchSchema },
-  watch_delete: { input: z.object({ id: z.string() }), output: ok },
   flow_map: {
     input: z.object({ windowHours: z.union([z.literal(24), z.literal(168), z.literal(720)]) }),
     output: flowMapSchema,
@@ -618,5 +492,3 @@ export function reviewLabel(t: { reviewMode: string; reviewerThreadId: string | 
 
 /** Realtime channel: payload `{ area }` tells open pages what to refetch. */
 export const CHANGED = "changed";
-/** Realtime channel for toasts: `{ title, body, taskId }`. */
-export const NOTICE = "notice";

@@ -54,14 +54,9 @@ reminders then.
 - **Delivery.** Answer directly. Only the need to pause gets reviewed. In BB, run `bb bbot brief`
   to show a reply during a team turn. Add `--task <job>` when relaying a Done result. Never schedule
   self-checks into lead threads.
-- **Corrections.** In BB, run `bb bbot correct --message <seq|latest> --old "exact wrong text" --new "right text"`
-  silently. Never announce an inline edit. If unavailable or unsuccessful, include only this short block
-  in your next visible reply (immediately if the user may act on it).
-
-  ```md
-  Correction to my <time> answer:
-  ~~wrong text~~ → right text
-  ```
+- **Corrections.** If an answer you sent was wrong in a way that matters to the user, say the right
+  thing in one plain sentence in your next visible reply; otherwise leave it. No special format or
+  strikethrough.
 
 ## Keep plans and briefs current
 

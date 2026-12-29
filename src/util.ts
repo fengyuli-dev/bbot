@@ -1,4 +1,5 @@
 // Small server-side helpers: bounded process execution and time formatting.
+import type { Database, Statement } from "better-sqlite3";
 import { experimental_execHostFile as execHostFile } from "@get-bb/plugin-sdk/process";
 import { TIME_ZONE } from "./site";
 
@@ -120,4 +121,18 @@ export function abortableSleep(ms: number, signal: AbortSignal): Promise<void> {
 
 export function shortId(): string {
   return Math.random().toString(36).slice(2, 8);
+}
+
+const DB_GEN_STMTS = new WeakMap<Database, Statement>();
+let txSeq = 0;
+
+export function dbGeneration(db: Database): string {
+  if (db.inTransaction) return `tx:${++txSeq}`;
+  let stmt = DB_GEN_STMTS.get(db);
+  if (!stmt) {
+    stmt = db.prepare(`SELECT total_changes() AS c, (SELECT * FROM pragma_data_version) AS v`);
+    DB_GEN_STMTS.set(db, stmt);
+  }
+  const r = stmt.get() as { c: number; v: number };
+  return `${r.c}:${r.v}`;
 }

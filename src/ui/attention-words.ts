@@ -1,19 +1,9 @@
-// Words, times and row summaries for the attention surfaces (src/ui/attention.tsx). Pure, with
+// Words and times for the attention surfaces (Tasks, Dashboard). Pure, with
 // type-only imports, so tests can import this file directly.
-import type { Attention, AttentionFinishedGoal, AttentionGoal, AttentionJob, AttentionState } from "../attention";
+import type { Attention, AttentionGoal, AttentionJob, AttentionState } from "../attention";
 
 const RAW_TIME_ZONE: string = /* @site timeZone */ "";
 const TIME_ZONE: string | undefined = RAW_TIME_ZONE || undefined;
-
-/** Minimal bb sidebar thread shape used for fallback status on top-level non-team threads. */
-export interface SidebarThreadLike {
-  parentThreadId?: string | null;
-  status?: string | null;
-  updatedAt?: number;
-  runtimeStatus?: string | null;
-  hasPendingInteraction?: boolean;
-  queuedWork?: string;
-}
 
 // ---------------------------------------------------------------- words and times
 
@@ -26,22 +16,6 @@ export function clockPT(ms: number, now = Date.now()): string {
   const t = CLOCK.format(new Date(ms));
   if (DATE.format(new Date(ms)) === DATE.format(new Date(now))) return t;
   return Math.abs(ms - now) < 6 * 24 * 3600_000 ? `${DAY.format(new Date(ms))} ${t}` : `${DATE.format(new Date(ms))}, ${t}`;
-}
-
-/** Compact clock for narrow sidebar rows: "6:10 PM", "Sun 9:00a" within a week, else "Dec 28". */
-export function sidebarClockPT(ms: number, now = Date.now()): string {
-  const t = CLOCK.format(new Date(ms));
-  if (DATE.format(new Date(ms)) === DATE.format(new Date(now))) return t;
-  const short = t.replace(/ (AM|PM)$/, (_, m: string) => m[0].toLowerCase());
-  return Math.abs(ms - now) < 6 * 24 * 3600_000 ? `${DAY.format(new Date(ms))} ${short}` : DATE.format(new Date(ms));
-}
-
-/** Compact span for the sidebar line: "40m", "5h", "2d". */
-export function shortSpan(ms: number): string {
-  const m = Math.max(1, Math.round(ms / 60_000));
-  if (m < 60) return `${m}m`;
-  const h = Math.round(m / 60);
-  return h < 48 ? `${h}h` : `${Math.round(h / 24)}d`;
 }
 
 /** Span in words: "40 min", "5 h", "2 d". */
@@ -63,16 +37,18 @@ export function turnState(jobsState: AttentionState, threadActive: boolean): Att
   return threadActive && jobsState !== "needs-you" && jobsState !== "failed" ? "running" : jobsState;
 }
 
-type TurnAware = { state: AttentionState; jobsState?: AttentionState; threadActive?: boolean };
-/** Re-apply the turn rule with bb's live thread status (null: keep the picture's). */
-export function applyTurn<T extends TurnAware>(x: T, live: boolean | null): T {
-  return live === null || live === Boolean(x.threadActive) ? x : { ...x, threadActive: live, state: turnState(x.jobsState ?? x.state, live) };
+/** The one sentence for work that stalled without a more exact reason. */
+export const STALLED_TOOLTIP = "Taking longer than usual with no recent activity";
+
+/** What the Chief or a goal knows about its work; activity.ts supplies `running` and `waiting`. */
+export interface RowFacts { needsYou: boolean; failed: boolean; stalled: boolean; running: boolean; waiting: boolean }
+/** The state word before a thread's own turn counts (turnState adds that). The only copy of this order. */
+export function decideRow(f: RowFacts): AttentionState {
+  return f.needsYou ? "needs-you" : f.failed ? "failed" : f.stalled ? "stalled" : f.running ? "running" : f.waiting ? "waiting" : "idle";
 }
 
-/** "running" when the conversation itself is working and no task gives a better phrase. */
-function turnPhrase(jobs: readonly AttentionJob[], now: number): string {
-  return !jobs.some((j) => j.waitingOn === null) ? "running" : runningPhrase(jobs, now);
-}
+/** Whether the Chief or any goal reads "running" (the picture is then refetched more often). */
+export const anyRunning = (a: Pick<Attention, "chief" | "goals">) => a.chief.state === "running" || a.goals.some((g) => g.state === "running");
 
 const upperFirst = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
 
@@ -102,16 +78,10 @@ export function finishPT(j: Pick<AttentionJob, "expectedAt" | "lowAt" | "highAt"
   return ahead(j.expectedAt, now) ? `~${fmt(j.expectedAt, now)}` : "";
 }
 
-/**
- * What a set of running jobs is doing, in standardized words: "running", with "· ~10:40 PM"
- * only when every job that is not waiting has a computed finish still ahead; "waiting on rack9"
- * when every job waits on one named thing ("2 jobs waiting" if targets differ). Never a guessed,
- * padded or past time; job counts stay in the tooltip.
- */
+/** A running conversation shows a finish only when every active job has one ahead. */
 export function runningPhrase(jobs: readonly AttentionJob[], now: number): string {
-  if (!jobs.length) return "idle";
   const active = jobs.filter((j) => j.waitingOn === null);
-  if (!active.length) return activeWaitPhrase(jobs) as string;
+  if (!active.length) return "running";
   if (!active.every((j) => ahead(j.expectedAt, now))) return "running";
   // When all of them are done: the latest finish, as a range when every job has one.
   const ranged = active.every((j) => j.lowAt != null && j.highAt != null);
@@ -120,7 +90,7 @@ export function runningPhrase(jobs: readonly AttentionJob[], now: number): strin
     lowAt: ranged ? Math.max(...active.map((j) => j.lowAt as number)) : null,
     highAt: ranged ? Math.max(...active.map((j) => j.highAt as number)) : null,
   };
-  return `running · ${finishPT(all, now, sidebarClockPT)}`;
+  return `running · ${finishPT(all, now)}`;
 }
 
 /**
@@ -141,7 +111,6 @@ export function activeWaitPhrase(jobs: readonly AttentionJob[]): string | null {
  */
 export const waitTarget = (j: AttentionJob): string => (j.blocker ? j.title || j.text : (j.waitingOn as string));
 
-/** A free-text reason cut at a word to fit a status line ("CI blocks new deployments…"); the full text goes on hover. */
 export function shortReason(text: string, max = 60): string {
   const flat = text.replace(/\s+/g, " ").trim();
   if (flat.length <= max) return flat;
@@ -194,7 +163,6 @@ export function partitionActiveTasks<T extends { id: string; kind: string; statu
   now: number,
   askTaskIds?: ReadonlySet<string>,
 ): {
-  attentionJobs: AttentionJob[];
   running: T[];
   waiting: T[];
   checking: T[];
@@ -229,65 +197,18 @@ export function partitionActiveTasks<T extends { id: string; kind: string; statu
   );
   const nextFinishAt = activeNextFinish(visible, now);
   const waitPhrase = nextFinishAt === null ? activeWaitPhrase(visible) : null;
-  return { attentionJobs, running, waiting, checking, blocked, nextFinishAt, nextFinishText: nextFinishWords(attentionJobs, nextFinishAt, now), waitPhrase };
+  return { running, waiting, checking, blocked, nextFinishAt, nextFinishText: nextFinishWords(attentionJobs, nextFinishAt, now), waitPhrase };
 }
 
 /** A job's state in words: stalled, waiting on what, or its computed finish; "" when the board has nothing certain to say. */
-export function jobFinish(j: AttentionJob, now: number, full = false): string {
+export function jobFinish(j: AttentionJob, now: number): string {
   if (j.overdue) return "stalled";
-  if (j.waitingOn !== null && j.blocker) return `blocked: ${full ? j.blocker : shortReason(j.blocker, 40)}`;
+  if (j.waitingOn !== null && j.blocker) return `blocked: ${j.blocker}`;
   if (j.waitingOn !== null) return `waiting on ${j.waitingOn}`;
   return finishPT(j, now);
 }
 
-/** Tooltip for a pill that already says what its jobs are doing: each job and its own state. */
-export function jobsTooltip(jobs: readonly AttentionJob[], now: number, shown = runningPhrase(jobs, now)): string {
-  return tooltipText([{ header: "Running:", items: jobItems(jobs, now, shown) }], []);
-}
-
-// ---------------------------------------------------------------- tone
-
-export type Tone = "you" | "late" | "running" | "waiting" | "quiet";
-export const TONE_OF: Record<AttentionState, Tone> = {
-  "needs-you": "you",
-  failed: "late",
-  stalled: "late",
-  running: "running",
-  waiting: "waiting",
-  idle: "quiet",
-  finished: "quiet",
-};
-/**
- * Text colors in the board's status palette (common.tsx CONCEPT_A_VARS). The theme may set the
- * --st-* variables to darker shades where the background is darker (the selected sidebar row).
- */
-export const TONE_COLOR: Record<Tone, string> = {
-  you: "var(--st-you-text, #b45309)",
-  late: "var(--st-late-text, #b91c1c)",
-  running: "var(--st-run-text, #047857)",
-  waiting: "var(--st-wait-text, #1d4ed8)",
-  quiet: "color-mix(in srgb, var(--foreground) 78%, var(--background))",
-};
-/** Dot colors in the same palette (icons need 3:1, so dots may be lighter than text). */
-export const DOT_COLOR: Record<Tone, string> = {
-  you: "var(--st-you-dot, #c76508)",
-  late: "var(--st-late-dot, #ef4444)",
-  running: "var(--st-run-dot, #059669)",
-  waiting: "var(--st-wait-dot, #3b82f6)",
-  quiet: "color-mix(in srgb, var(--foreground) 54%, transparent)",
-};
-
-// ---------------------------------------------------------------- sidebar rows
-
-export interface RowSummary {
-  tone: Tone;
-  /** The few words on the row's metadata line. */
-  line: string;
-  /** Details for the tooltip. */
-  detail: string;
-  /** The glyph that replaces the draft pencil; null shows none. */
-  glyph: { icon: string; label: string; tone: "default" | "error" | "running" } | null;
-}
+// ---------------------------------------------------------------- goal and job summaries
 
 const SOURCE_MONTH = "(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)";
 const SOURCE_DATE = `(${SOURCE_MONTH} \\d{1,2}(?:, \\d{4})?|\\d{4}-\\d{2}-\\d{2})`;
@@ -329,22 +250,8 @@ function tooltipText(lists: { header: string; items: string[] }[], notes: string
 
 /** A job for a tooltip list: its title and, when certain, its state ("~6:40 PM", "waiting on rack9"). */
 export function jobItem(j: AttentionJob, now: number): string {
-  const f = jobFinish(j, now, true);
+  const f = jobFinish(j, now);
   return `${j.title || j.text}${f ? ` — ${f}` : ""}`;
-}
-
-/**
- * Tooltip items for running jobs. A lone job whose state the visible words already give
- * ("running · ~6:32 PM", "waiting on rack9") shows just its title.
- */
-export function jobItems(jobs: readonly AttentionJob[], now: number, shown = ""): string[] {
-  const only = jobs.length === 1 ? jobs[0] : null;
-  if (only) {
-    const f = jobFinish(only, now);
-    const words = !f || f === "stalled" || f.startsWith("waiting on ") || f.startsWith("blocked: ") ? f : finishPT(only, now, sidebarClockPT);
-    if (f && shown.includes(words)) return [only.title || only.text];
-  }
-  return jobs.map((j) => jobItem(j, now));
 }
 
 /** A stuck note without the goal name the row already shows ("docs-v2: X has run 3 h" → "X has run 3 h"). */
@@ -355,71 +262,62 @@ function stuckNote(text: string, leadTitle: string): string {
   return rest.startsWith("its conversation") ? `The lead's conversation${rest.slice("its conversation".length)}` : upperFirst(rest);
 }
 
-export interface GoalDetailOptions {
-  /** The state words the surface shows ("running · ~6:32 PM"); a lone job does not repeat them. */
-  shown?: string;
-  /** The surface shows "next update by" itself. */
-  nextUpdateShown?: boolean;
-  /** List running tasks (off where another pill on the same strip lists them). */
-  tasks?: boolean;
-}
-
 export function goalPauseDetail(g: Pick<AttentionGoal, "hold" | "leadWaitReason">): string | undefined {
   if (g.hold) return pauseDetail(g.hold);
   if (g.leadWaitReason) return `Paused by the lead: ${g.leadWaitReason}`;
 }
 
-/** What a goal's row does not already say: questions, running tasks with finish times, late update, pause, stuck notes. */
-export function goalDetail(g: AttentionGoal, a: Attention, now: number, opts: GoalDetailOptions = {}): string {
+/** What a goal's summary does not already say: questions, running tasks with finish times, late update, pause, stuck notes. */
+export function goalDetail(g: AttentionGoal, a: Attention, now: number, stalledLabel = false): string {
   const asks = a.asks.filter((x) => x.goalKey === g.key).map((x) => x.text);
-  const running = opts.tasks === false ? [] : jobItems(g.running, now, opts.shown);
+  const only = g.running.length === 1 ? g.running[0] : null;
+  const running = stalledLabel && only?.overdue ? [only.title || only.text] : g.running.map((j) => jobItem(j, now));
   const notes: string[] = [];
   if (g.threadActive && !g.running.length) notes.push("The lead's conversation is working now");
   if (g.updateLateMs) notes.push(`Update ${longSpan(g.updateLateMs)} late (was due ${clockPT(a.now - g.updateLateMs, now)})`);
-  else if (!opts.nextUpdateShown && ahead(g.nextUpdateAt, now)) notes.push(`Next update by ${clockPT(g.nextUpdateAt, now)}`);
+  else if (ahead(g.nextUpdateAt, now)) notes.push(`Next update by ${clockPT(g.nextUpdateAt, now)}`);
   const pause = goalPauseDetail(g);
   if (pause) notes.push(pause);
   for (const s of a.stuck.filter((x) => x.goalKey === g.key && x.kind !== "update-late")) notes.push(stuckNote(s.text, g.leadTitle));
   return tooltipText([{ header: "Needs you:", items: asks }, { header: "Running:", items: running }], notes);
 }
 
-/** `now` is the viewer's clock (default: when the picture was computed); times at or before it are dropped. */
-export function goalRow(g: AttentionGoal, a: Attention, now = a.now): RowSummary {
-  const tone = TONE_OF[g.state];
-  const { line, glyph } = goalLine(g, now);
-  return { tone, line, detail: goalDetail(g, a, now, { shown: line }), glyph };
+/** Plain-word reason for a stuck task from the shared picture, without repeating its goal prefix. */
+export function stuckReasonFor(a: Attention | null, taskId: string): string | null {
+  if (!a) return null;
+  const s = a.stuck.find((x) => x.taskId === taskId);
+  if (!s) return null;
+  const lead = s.goalKey ? a.goals.find((g) => g.key === s.goalKey)?.leadTitle : null;
+  return lead ? stuckNote(s.text, lead) : s.text;
 }
 
-function goalLine(g: AttentionGoal, now: number): Pick<RowSummary, "line" | "glyph"> {
+function goalLine(g: AttentionGoal, now: number): string {
   switch (g.state) {
     case "needs-you":
-      return { line: g.askCount > 1 ? `needs you · ${g.askCount}` : "needs you", glyph: { icon: "MessageQuestion", label: "Needs you", tone: "default" } };
+      return g.askCount > 1 ? `needs you · ${g.askCount}` : "needs you";
     case "failed":
-      return { line: "failed", glyph: { icon: "CircleX", label: "Failed", tone: "error" } };
+      return "failed";
     case "stalled":
-      return { line: "stalled", glyph: { icon: "AlertTriangle", label: "Stalled", tone: "error" } };
+      return "stalled";
     case "running":
-      return { line: turnPhrase(g.running, now), glyph: { icon: "Loading", label: g.running.length ? "Tasks running" : "Running", tone: "running" } };
+      return runningPhrase(g.running, now);
     case "waiting":
-      return { line: goalWaitLine(g), glyph: null };
+      return goalWaitLine(g);
     case "finished":
-      return { line: "finished", glyph: null };
+      return "finished";
     default:
-      return { line: "idle", glyph: null };
+      return "idle";
   }
 }
 
 /**
- * A goal's state for the detailed views (thread Info, task dialog, board,
- * goal strip): the same 7 attention words from the shared picture, never the goal task's raw
+ * A goal's state for the detailed views (task dialog, Tasks):
+ * the same 7 attention words from the shared picture, never the goal task's raw
  * status. `chipTone`/`glyph` map the state onto the board's chip styles. Null when the picture
  * does not cover the goal (no picture yet, or a goal that is neither open nor met).
  */
 export interface GoalWord {
   state: AttentionState;
-  /** Detailed status, lower case: "idle", "running · ~10:40 PM", "waiting on rack9", "needs you · 2". */
-  line: string;
-  /** Same words for a chip: first letter upper case. */
   label: string;
   detail: string;
   chipTone: "you" | "blocked" | "active" | "done";
@@ -441,38 +339,37 @@ export function goalWord(goalId: number | null | undefined, a: Attention | null,
   const key = `g${goalId}`;
   const g = a.goals.find((x) => x.key === key);
   if (g) {
-    const row = goalRow(g, a, now);
-    return { state: g.state, line: row.line, label: upperFirst(row.line), detail: row.detail, ...CHIP_OF[g.state] };
+    const line = goalLine(g, now);
+    return { state: g.state, label: upperFirst(line), detail: g.state === "stalled" ? goalDetail(g, a, now, true) : "", ...CHIP_OF[g.state] };
   }
   const f = a.finishedGoals.find((x) => x.key === key);
   if (f) {
-    const row = finishedGoalRow(f, now);
-    return { state: "finished", line: row.line, label: upperFirst(row.line), detail: row.detail, ...CHIP_OF.finished };
+    return { state: "finished", label: "Finished", detail: "", ...CHIP_OF.finished };
   }
   return null;
 }
 
 /**
  * A job's attention state from the shared picture: failed wins over running, then stalled,
- * waiting on something, running. Null when the picture says nothing about the job (not running,
+ * waiting on something, running, idle (the board has it running and nothing works on it). Null when the picture says nothing about the job (not running,
  * not failed), so the caller shows the task's stage word (Up next, Checking, Done).
  */
 export function jobState(
   task: { id: string; kind: string },
   a: Attention | null,
-): { state: Extract<AttentionState, "failed" | "stalled" | "waiting" | "running">; waitingOn: string | null } | null {
+): { state: Extract<AttentionState, "failed" | "stalled" | "waiting" | "running" | "idle">; waitingOn: string | null } | null {
   if (!a || task.kind !== "task") return null;
   if (a.stuck.some((s) => s.kind === "errored" && s.taskId === task.id)) return { state: "failed", waitingOn: null };
   const job = [...a.goals.flatMap((g) => g.running), ...a.chief.running].find((j) => j.taskId === task.id);
   if (!job && a.stuck.some((s) => (s.kind === "past-usual" || s.kind === "blocked") && s.taskId === task.id)) return { state: "stalled", waitingOn: null };
-  if (!job) return null;
+  if (!job) return a.idleTaskIds?.includes(task.id) ? { state: "idle", waitingOn: null } : null;
   if (job.overdue) return { state: "stalled", waitingOn: null };
   if (job.waitingOn !== null) return { state: "waiting", waitingOn: job.waitingOn };
   return { state: "running", waitingOn: null };
 }
 
 /**
- * The chip a job shows on every surface (map card, task dialog, thread Info), from the shared
+ * The chip a job shows on every surface (map card, task dialog), from the shared
  * picture. `asked` is whether the user is being asked about this task. Null when the picture
  * has no attention state for it: the caller shows the task's stage word instead.
  */
@@ -491,96 +388,48 @@ export function jobWord(
       return { state: js.state, label: "Stalled", ...CHIP_OF.stalled };
     case "waiting":
       return { state: js.state, label: `Waiting on ${js.waitingOn}`, chipTone: "active", glyph: "next" };
+    case "idle":
+      return { state: js.state, label: "Idle", ...CHIP_OF.idle };
     default:
       return { state: js.state, label: "Running", ...CHIP_OF.running };
   }
 }
 
-/** A met goal's lead row. */
-export function finishedGoalRow(g: AttentionFinishedGoal, now = g.finishedAt): RowSummary {
-  // The row says "finished"; only the time is new.
-  return { tone: "quiet", line: "finished", detail: g.finishedAt ? `Finished at ${clockPT(g.finishedAt, now)}` : "", glyph: null };
-}
-
-/** The Chief's row covers work outside open goals. */
-export function chiefRow(a: Attention, thread?: SidebarThreadLike | null): SidebarRow {
-  return activeRow(a, thread);
-}
-
-/** Non-overdue running jobs shown as a secondary pill on a goal strip (omitted when every job is overdue). */
-export function leadSecondaryRunning(g: AttentionGoal): AttentionJob[] {
-  if (g.state === "running" || g.state === "waiting") return [];
-  return g.running.filter((j) => !j.overdue);
-}
-
-/** Partition Chief-level issues: Chief's own conversation errors stay separate from ungrouped "Other work" tasks. */
-export function chiefStripIssues(a: Attention) {
-  return {
-    chiefAsks: a.asks.filter((x) => x.goalKey === null),
-    chiefErrors: a.stuck.filter((x) => x.goalKey === null && x.taskId === null),
-    otherStuck: a.stuck.filter((x) => x.goalKey === null && x.taskId !== null),
+// All mounted surfaces share the same LiveStore snapshot. Give the normal
+// signal (batched for 150 ms) a chance to replace it before asking once.
+const refreshes = new WeakMap<Attention, { timer: ReturnType<typeof setTimeout>; readers: Set<() => void> }>();
+export function schedulePictureRefresh(picture: Attention | null, refetch: () => void) {
+  if (picture?.refreshInMs == null) return;
+  let pending = refreshes.get(picture);
+  if (!pending) {
+    const readers = new Set<() => void>();
+    const timer = setTimeout(() => readers.values().next().value?.(), picture.refreshInMs + 280);
+    pending = { timer, readers };
+    refreshes.set(picture, pending);
+  }
+  pending.readers.add(refetch);
+  return () => {
+    pending.readers.delete(refetch);
+    if (!pending.readers.size) {
+      clearTimeout(pending.timer);
+      refreshes.delete(picture);
+    }
   };
 }
 
-type SidebarRow = Pick<RowSummary, "tone" | "glyph"> & {
-  line: "needs you" | "stuck" | "running" | "waiting" | "idle" | "finished";
-  pause?: string;
-};
-
-/** The metadata and glyph must agree even between board updates. */
-function sidebarStatus(thread?: SidebarThreadLike | null, board?: {
-  needsYou: boolean; stuck: boolean; active: boolean; updatedAt?: number | null; running: boolean; waiting: boolean;
-}): SidebarRow {
-  if (board?.needsYou || thread?.hasPendingInteraction)
-    return { tone: "you", line: "needs you", glyph: { icon: "MessageQuestion", label: "Needs you", tone: "default" } };
-  if (board?.stuck || thread?.status === "error" || thread?.runtimeStatus === "error" || thread?.queuedWork === "failed")
-    return { tone: "late", line: "stuck", glyph: { icon: "AlertTriangle", label: "Stuck", tone: "error" } };
-  // The sidebar and the attention RPC receive the same turn events independently.
-  // A stale idle row must not hide a newer turn, or vice versa.
-  const newerBoard = board?.updatedAt != null && thread?.updatedAt != null && board.updatedAt > thread.updatedAt;
-  const active = thread && !newerBoard ? midTurn(thread.status) || midTurn(thread.runtimeStatus) : board?.active;
-  const queued = thread?.queuedWork === "waiting";
-  if (active || board?.running || queued)
-    return { tone: "running", line: "running", glyph: { icon: "Loading", label: "Running", tone: "running" } };
-  if (board?.waiting)
-    return { tone: "waiting", line: "waiting", glyph: null };
-  return { tone: "quiet", line: "idle", glyph: null };
-}
-
-function activeRow(a: Attention, thread?: SidebarThreadLike | null, goal?: AttentionGoal): SidebarRow {
-  const owns = (item: { goalKey: string | null }) => item.goalKey === (goal?.key ?? null);
-  const owner = goal ?? a.chief;
-  const jobs = owner.running;
-  const extra = a.sidebar?.extra.filter(owns) ?? [];
-  return sidebarStatus(thread, {
-    needsYou: extra.some((j) => j.state === "needs you") || a.asks.some(owns),
-    stuck: extra.some((j) => j.state === "stuck") || a.stuck.some(owns),
-    active: owner.threadActive,
-    updatedAt: owner.threadUpdatedAt,
-    running: owner.jobsState === "running" || jobs.some((j) => j.waitingOn === null) || extra.some((j) => j.state === "running"),
-    waiting: owner.jobsState === "waiting" || jobs.some((j) => j.waitingOn !== null) || extra.some((j) => j.state === "waiting") || Boolean(goal?.leadWaitReason && !goal.hold),
-  });
-}
-
-export function fallbackThreadRow(thread: SidebarThreadLike): SidebarRow {
-  return sidebarStatus(thread);
-}
-
-export function rowFor(threadId: string, a: Attention | null, thread?: SidebarThreadLike | null): SidebarRow | null {
-  if (!a) return null;
-  if (a.chief.threadId === threadId) return chiefRow(a, thread);
-  const goal = a.goals.find((x) => x.leadThreadId === threadId);
-  if (goal) {
-    const row = activeRow(a, thread, goal);
-    const pause = goalPauseDetail(goal);
-    return pause ? { ...row, pause } : row;
-  }
-  if (a.finishedGoals?.some((x) => x.leadThreadId === threadId))
-    return { tone: "quiet", line: "finished", glyph: null };
-  // Desks are top-level threads too. Keep them out of the generic status fallback.
-  if (a.sidebar?.desks.some((desk) => desk.threadId === threadId)) return null;
-  if (!thread || thread.parentThreadId != null || a.excludedThreadIds?.includes(threadId)) return null;
-  return fallbackThreadRow(thread);
+/**
+ * Finds a change whose signal never arrived: every VERSION_CHECK_MS a visible page asks which picture is
+ * current and refetches only when it shows another. All rows and cards on a page share one check.
+ */
+export const VERSION_CHECK_MS = 2_000;
+export function createVersionCheck(clock: () => number, hidden: () => boolean) {
+  let last = -Infinity;
+  return async (current: () => Promise<string>, shown: () => string | undefined, refetch: () => void): Promise<void> => {
+    if (hidden() || clock() - last < VERSION_CHECK_MS - 100) return;
+    last = clock();
+    const version = await current().catch(() => null); // the next check tries again
+    if (version !== null && version !== shown()) refetch(); // also when the first load failed and nothing is shown
+  };
 }
 
 export interface RefreshTarget {
@@ -632,10 +481,6 @@ export function subscribePeriodicRefresh(
   };
 }
 
-
-/** The viewer's clock for a picture: never behind the time it was computed. */
-export const viewNow = (a: Pick<Attention, "now"> | null, clock = Date.now()) => Math.max(a?.now ?? 0, clock);
-
 /** The soonest shown time still ahead of `now`, across the given times; null when none. */
 export function nextExpiry(times: readonly (number | null | undefined)[], now: number): number | null {
   let best: number | null = null;
@@ -643,10 +488,10 @@ export function nextExpiry(times: readonly (number | null | undefined)[], now: n
   return best;
 }
 
-/** When each time a picture can show (job finishes, the soonest result, next update) stops showing. */
+/** When each time a picture can show (job finishes, next update) stops showing. */
 export const pictureTimes = (a: Attention | null): number[] =>
   a
-    ? [a.nextResultAt, ...a.chief.running.map((j) => j.expectedAt), ...a.goals.flatMap((g) => [g.doneAt, g.nextResultAt, g.nextUpdateAt, ...g.running.map((j) => j.expectedAt)])]
+    ? [...a.chief.running.map((j) => j.expectedAt), ...a.goals.flatMap((g) => [g.nextUpdateAt, ...g.running.map((j) => j.expectedAt)])]
         .filter((x): x is number => typeof x === "number")
         // A time stops showing when its own minute starts.
         .map(shownMinute)

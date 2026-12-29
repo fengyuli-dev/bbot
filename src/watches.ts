@@ -3,14 +3,20 @@
 // wakes the thread that created it on every change, on overdue, and when it
 // cannot check. Polling never exceeds 30 minutes between checks.
 import type { Database } from "better-sqlite3";
-import type { Watch, WatchEvent, WatchKind } from "./contract";
+import { STATUS_LABEL, type TaskStatus, type Watch, type WatchEvent, type WatchKind } from "./contract";
 import { Gitlab, parseGitlabRef, refLabel, type CheckResult } from "./gitlab";
-import { posix } from "node:path";
-import { clip, minutes, pt, run, shortId, WORKSPACE_WRAPPER } from "./util";
+import { promises as fs } from "node:fs";
+import { tmpdir } from "node:os";
+import { posix, resolve, sep } from "node:path";
+import { clip, dbGeneration, minutes, pt, run, shortId, WORKSPACE_WRAPPER } from "./util";
 
 export const MAX_INTERVAL_SEC = 30 * 60;
 const MIN_INTERVAL_SEC = 60;
+/** A watched GitLab pipeline or job keeps a row "running", so look often enough that its end shows soon. */
+const GITLAB_RUN_INTERVAL_SEC = 15;
 const ERROR_NOTIFY_THRESHOLD = 3;
+const LOOK_EVERY_MS = 1_000;
+const LOOK_LIMIT_MS = 500;
 
 export const WATCH_QUIET_MIGRATIONS = [
   `ALTER TABLE watches ADD COLUMN overdue_notified_state TEXT`,
@@ -118,12 +124,15 @@ export class Watches {
     private readonly gitlab: Gitlab,
     private readonly root: () => string,
     private readonly notify: Notify,
+    private readonly authorized: (watch: Watch) => boolean,
     private readonly changed: () => void,
     /** Instruction text from agent-team/references/bb.md. */
     private readonly tpl: (name: string, vars?: Record<string, string>) => string = () => "",
   ) {}
 
-  private toWatch(r: Row): Watch {
+  private listCache: { key: string; at: number; nextExpiryAt: number; watches: Watch[] } | null = null;
+
+  private toWatch(r: Row, now = Date.now()): Watch {
     return {
       id: r.id,
       kind: r.kind,
@@ -147,7 +156,7 @@ export class Watches {
       lastError: r.last_error,
       approvalId: r.approval_id ?? null,
       createdAt: r.created_at,
-      overdue: r.phase === "watching" && r.eta_at !== null && Date.now() > r.eta_at,
+      overdue: r.phase === "watching" && r.eta_at !== null && now > r.eta_at,
       notifyIntermediate: Boolean(r.notify_intermediate),
     };
   }
@@ -163,18 +172,36 @@ export class Watches {
     return w;
   }
 
-  list(opts: { includeFinished: boolean; threadId?: string }): Watch[] {
-    const where: string[] = [];
-    const args: unknown[] = [];
-    if (!opts.includeFinished) where.push(`(phase = 'watching' OR last_change_at > ?)`), args.push(Date.now() - 24 * 3600_000);
-    if (opts.threadId) where.push(`thread_id = ?`), args.push(opts.threadId);
+  /** `taskId` narrows the whole history to one job's watches. */
+  list(opts: { includeFinished: boolean; taskId?: string }): Watch[] {
+    const now = Date.now();
+    if (!opts.includeFinished) {
+      const key = dbGeneration(this.db);
+      const cached = this.listCache;
+      if (cached && cached.key === key && now >= cached.at && now < cached.nextExpiryAt) return cached.watches.slice();
+      const rows = this.db
+        .prepare(
+          `SELECT * FROM watches WHERE (phase = 'watching' OR last_change_at > ?)
+           ORDER BY CASE phase WHEN 'watching' THEN 0 ELSE 1 END, COALESCE(last_change_at, created_at) DESC LIMIT 500`,
+        )
+        .all(now - 24 * 3600_000) as Row[];
+      let nextExpiryAt = Infinity;
+      for (const r of rows) {
+        if (r.phase !== "watching" && r.last_change_at !== null) nextExpiryAt = Math.min(nextExpiryAt, r.last_change_at + 24 * 3600_000);
+        if (r.phase === "watching" && r.eta_at !== null && now <= r.eta_at) nextExpiryAt = Math.min(nextExpiryAt, r.eta_at + 1);
+      }
+      const watches = rows.map((r) => this.toWatch(r, now));
+      this.listCache = { key, at: now, nextExpiryAt, watches };
+      return watches.slice();
+    }
+    const { taskId } = opts;
     const rows = this.db
       .prepare(
-        `SELECT * FROM watches ${where.length ? `WHERE ${where.join(" AND ")}` : ""}
+        `SELECT * FROM watches ${taskId ? "WHERE task_id = ?" : ""}
          ORDER BY CASE phase WHEN 'watching' THEN 0 ELSE 1 END, COALESCE(last_change_at, created_at) DESC LIMIT 500`,
       )
-      .all(...args) as Row[];
-    return rows.map((r) => this.toWatch(r));
+      .all(...(taskId ? [taskId] : [])) as Row[];
+    return rows.map((r) => this.toWatch(r, now));
   }
 
   events(id: string): WatchEvent[] {
@@ -251,6 +278,9 @@ export class Watches {
       }
     }
     if (input.host && !/^[\w.@-]+$/.test(input.host)) throw new Error("--host must be an SSH alias.");
+    // A late request must not watch for a job that already closed; a met goal still routes updates to its lead.
+    const [parent] = this.closedJobs(input.taskId);
+    if (parent) throw new Error(input.pendingApproval ? "Use an open task." : `${parent.id} is already ${STATUS_LABEL[parent.status]}.`);
 
     const dup = this.db
       .prepare(`SELECT id FROM watches WHERE phase IN ('watching', 'pending') AND kind = ? AND target = ? AND COALESCE(thread_id,'') = ?`)
@@ -258,10 +288,9 @@ export class Watches {
     if (dup) return this.require(dup.id);
 
     const now = Date.now();
-    const intervalSec = Math.min(
-      MAX_INTERVAL_SEC,
-      Math.max(MIN_INTERVAL_SEC, Math.round((input.intervalMinutes ?? defaultInterval(kind)) * 60)),
-    );
+    const intervalSec = input.intervalMinutes === null && (kind === "pipeline" || kind === "job")
+      ? GITLAB_RUN_INTERVAL_SEC
+      : Math.min(MAX_INTERVAL_SEC, Math.max(MIN_INTERVAL_SEC, Math.round((input.intervalMinutes ?? defaultInterval(kind)) * 60)));
     const id = `w${shortId()}`;
     this.db
       .prepare(
@@ -294,12 +323,26 @@ export class Watches {
     this.db.prepare(`UPDATE watches SET approval_id = ? WHERE id = ?`).run(approvalId, id);
   }
 
+  /** Closed jobs that must not be watched for: this one, or any with a live watcher. */
+  closedJobs(id?: string | null): { id: string; status: TaskStatus }[] {
+    return this.db.prepare(`SELECT t.id, t.status FROM tasks t LEFT JOIN goals g ON g.id = t.goal_id AND t.kind = 'goal'
+      WHERE t.status IN ('done', 'cancelled') AND g.status IS NOT 'met'
+        AND ${id === undefined ? "t.id IN (SELECT task_id FROM watches WHERE phase IN ('watching', 'pending'))" : "t.id = ?"}`)
+      .all(...(id === undefined ? [] : [id])) as { id: string; status: TaskStatus }[];
+  }
+
+  byApproval(id: number): Watch | null {
+    const row = this.db.prepare("SELECT * FROM watches WHERE approval_id = ? AND phase IN ('watching', 'pending')").get(id) as Row | undefined;
+    return row ? this.toWatch(row) : null;
+  }
+
   /** The user decided on a pending command check. */
   resolvePending(approvalId: number, granted: boolean): Watch | null {
     const row = this.db.prepare(`SELECT * FROM watches WHERE approval_id = ? AND phase = 'pending'`).get(approvalId) as Row | undefined;
     if (!row) return null;
     const now = Date.now();
     if (granted) {
+      if (!this.authorized(this.toWatch(row))) throw new Error(`A-${approvalId} is already withdrawn.`);
       // The ETA clock starts when the check starts.
       const etaShift = row.eta_at === null ? null : row.eta_at + (now - row.created_at);
       this.db.prepare(`UPDATE watches SET phase = 'watching', next_check_at = ?, eta_at = ? WHERE id = ?`).run(now, etaShift, row.id);
@@ -331,12 +374,6 @@ export class Watches {
     return this.require(id);
   }
 
-  delete(id: string): void {
-    this.db.prepare(`DELETE FROM watches WHERE id = ?`).run(id);
-    this.db.prepare(`DELETE FROM watch_events WHERE watch_id = ?`).run(id);
-    this.changed();
-  }
-
   setEta(id: string, etaMinutes: number): Watch {
     this.require(id);
     this.db.prepare(`UPDATE watches SET eta_at = ?, overdue_notified_at = NULL, overdue_notified_state = NULL WHERE id = ?`).run(Date.now() + etaMinutes * 60_000, id);
@@ -350,6 +387,46 @@ export class Watches {
         .prepare(`SELECT id FROM watches WHERE phase = 'watching' AND (next_check_at IS NULL OR next_check_at <= ?) ORDER BY next_check_at LIMIT 50`)
         .all(Date.now()) as { id: string }[]
     ).map((r) => r.id);
+  }
+
+  private looks = new Map<string, { busy: boolean; nextAt: number; found: boolean }>();
+  /**
+   * Watches whose files now all exist, so check() can end them ahead of its regular time. A look never
+   * blocks the server: it is asynchronous, one at a time per watch, and answered within LOOK_LIMIT_MS;
+   * a slow one is repeated less often. Only plain patterns (no `**`) under the workspace or the temp
+   * folder qualify, since other disks may be network storage that can stall. Everything else, a watch
+   * whose last check failed, and one already reported here is left to the regular check.
+   */
+  async localFilesReady(): Promise<string[]> {
+    const rows = this.db.prepare(`SELECT id, target, until_re FROM watches WHERE phase = 'watching' AND kind = 'files' AND target LIKE 'local:%' AND until_re IS NOT NULL AND error_count = 0`)
+      .all() as { id: string; target: string; until_re: string }[];
+    const ids = new Set(rows.map((r) => r.id));
+    for (const [id, look] of this.looks) if (!ids.has(id) && !look.busy) this.looks.delete(id);
+    const ready = await Promise.all(rows.map(async (r) => {
+      const path = this.quickPath(r.target.slice("local:".length));
+      const look = this.looks.get(r.id) ?? { busy: false, nextAt: 0, found: false };
+      this.looks.set(r.id, look);
+      if (!path || look.busy || look.found || performance.now() < look.nextAt) return null;
+      const from = performance.now();
+      look.busy = true;
+      const seen = hasFiles(path, Number(r.until_re)).catch(() => false).finally(() => {
+        look.busy = false;
+        look.nextAt = performance.now() + Math.max(LOOK_EVERY_MS, (performance.now() - from) * 50);
+      });
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const late = new Promise<false>((done) => { timer = setTimeout(() => done(false), LOOK_LIMIT_MS); });
+      look.found = await Promise.race([seen, late]);
+      clearTimeout(timer);
+      return look.found ? r.id : null;
+    }));
+    return ready.filter((id): id is string => id !== null);
+  }
+
+  /** The full pattern when a quick look is safe, else null. */
+  private quickPath(pattern: string): string | null {
+    if (pattern.includes("**")) return null;
+    const path = resolve(this.root(), pattern);
+    return [this.root(), tmpdir()].some((dir) => path.startsWith(resolve(dir) + sep)) ? path : null;
   }
 
   /** Send at most one overdue notice per watch state; afterwards the card flag stays overdue without waking the thread again until state or ETA changes. */
@@ -381,6 +458,7 @@ export class Watches {
     try {
       const w = this.require(id);
       if (w.phase !== "watching") return w;
+      if (!this.authorized(w)) return this.stop(id);
       const now = Date.now();
       let result: CheckResult;
       try {
@@ -457,7 +535,8 @@ export class Watches {
           await this.notify(next, `${head}${eta}${link}${detail}${remainder}`);
         }
       }
-      this.changed();
+      // A frequent check that saw nothing new does not make every open page refetch.
+      if (changed || result.terminal || w.errorCount > 0 || w.lastCheckedAt === null || now - w.lastCheckedAt >= MIN_INTERVAL_SEC * 1000) this.changed();
       return this.require(id);
     } finally {
       this.inFlight.delete(id);
@@ -551,28 +630,25 @@ export class Watches {
   }
 
   counts() {
-    const now = Date.now();
-    const one = (sql: string, ...a: unknown[]) => (this.db.prepare(sql).get(...a) as { n: number }).n;
-    return {
-      active: one(`SELECT COUNT(*) n FROM watches WHERE phase = 'watching'`),
-      overdue: one(`SELECT COUNT(*) n FROM watches WHERE phase = 'watching' AND eta_at IS NOT NULL AND eta_at < ?`, now),
-      failing: one(
-        `SELECT COUNT(*) n FROM watches WHERE (phase = 'finished' AND outcome = 'failure' AND last_change_at > ?) OR (phase = 'watching' AND error_count >= ?)`,
-        now - 24 * 3600_000,
-        ERROR_NOTIFY_THRESHOLD,
-      ),
-      recentlyFinished: one(`SELECT COUNT(*) n FROM watches WHERE phase = 'finished' AND last_change_at > ?`, now - 24 * 3600_000),
-    };
+    return this.db.prepare(`SELECT COUNT(*) overdue FROM watches WHERE phase = 'watching' AND eta_at < ?`).get(Date.now()) as { overdue: number };
   }
 
+}
+
+/** Whether at least `count` files match; stops at the first `count`. */
+async function hasFiles(path: string, count: number): Promise<boolean> {
+  if (!/[*?[\]{}()!+@\\]/.test(path)) return count <= 1 && fs.stat(path).then(() => true);
+  let n = 0;
+  for await (const _ of fs.glob(path)) if (++n >= count) return true;
+  return false;
 }
 
 function defaultInterval(kind: WatchKind): number {
   return kind === "task" ? 1 : kind === "mr" ? 10 : kind === "command" ? 10 : 5;
 }
 
-const watchFields = `label, phase, eta_at, CASE WHEN phase = 'pending' AND approval_id IS NULL THEN 'in review' WHEN phase = 'pending' THEN 'awaiting approval' ELSE state END AS state`;
-type WatchState = { label: string; phase: Watch["phase"]; eta_at: number | null; state: string | null };
+const watchFields = `label, CASE WHEN phase = 'pending' AND approval_id IS NULL THEN 'in review' WHEN phase = 'pending' THEN 'awaiting approval' ELSE state END AS state`;
+type WatchState = { label: string; state: string | null };
 
 export function activeWatchSummary(db: Database, taskId: string) {
   return summarize(db.prepare(`SELECT ${watchFields} FROM watches WHERE task_id = ? AND phase IN ('watching', 'pending') ORDER BY created_at`)
@@ -592,12 +668,9 @@ export function activeWatchSummaries(db: Database) {
 }
 
 function summarize(rows: WatchState[]) {
-  const now = Date.now();
   const first = rows[0];
-  const overdueCount = rows.filter((r) => r.phase === "watching" && r.eta_at !== null && now > r.eta_at).length;
   return {
     count: rows.length,
-    overdueCount,
     waitingOn: first ? `${first.label}${first.state ? ` · ${first.state}` : ""}${rows.length > 1 ? ` (+${rows.length - 1})` : ""}` : null,
   };
 }

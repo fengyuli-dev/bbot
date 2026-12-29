@@ -1,59 +1,20 @@
-import { withReview } from "./review-fixture.mjs";
+import { bootTeam } from "./team-fixture.mjs";
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { createFakePluginHost, makeThreadResponse } from "./fake-host.mjs";
+import { makeThreadResponse } from "./fake-host.mjs";
 import plugin from "../dist/server.js";
 import { filterLeadTimelineRows, fillFilteredTimeline, timelineRequestMode } from "../src/quiet-turns.ts";
 
 test("goal lead quiet-turn state tracks leads, explicit briefs, and approval asks without hiding user turns", async (t) => {
-  const threads = new Map();
   const timelines = new Map();
-  const spawned = [];
-  const sent = [];
-
-  let host = createFakePluginHost({
-    pluginId: "bbot",
-    sdk: {
-      projects: { list: async () => [{ id: "proj_test", name: "Workspace", sources: [] }] },
-      providers: { list: async () => [] },
-      threads: {
-        get: async ({ threadId }) => {
-          const thread = threads.get(threadId);
-          if (!thread) throw Object.assign(new Error("missing"), { status: 404 });
-          return thread;
-        },
-        spawn: async (payload) => {
-          const thread = makeThreadResponse({ id: `thr_${spawned.length + 1}`, status: "idle", title: payload.title });
-          spawned.push({ thread, ...payload });
-          threads.set(thread.id, thread);
-          return thread;
-        },
-        send: async (message) => { sent.push(message); },
-        update: async () => {},
-        timeline: async ({ threadId }) => ({
-          rows: timelines.get(threadId) ?? [],
-          timelinePage: { olderCursor: null },
-        }),
-        events: { list: async () => [{ seq: 10 }] },
-      },
-    },
+  const { host, threads, live, cli, ok, rpc } = await bootTeam(t, plugin, {
+    threadExtras: false,
+    resetChief: false,
+    threadSdk: () => ({
+      timeline: async ({ threadId }) => ({ rows: timelines.get(threadId) ?? [], timelinePage: { olderCursor: null } }),
+      events: { list: async () => [{ seq: 10 }] },
+    }),
   });
-  t.after(async () => host.harness.lifecycle.dispose());
-  await plugin(host.bb);
-  const db = host.bb.storage.database();
-  for (const [key, id] of [["chiefThreadId", "thr_chief"], ["relayThreadId", "thr_relay"]]) {
-    threads.set(id, makeThreadResponse({ id, status: "idle" }));
-    db.prepare("INSERT INTO strings (key, value) VALUES (?, ?)").run(key, id);
-  }
-  host = await host.harness.lifecycle.reload(plugin);
-  const live = host.bb.storage.database();
-  const cli = (argv, threadId) => withReview(host, argv, { threadId, projectId: "proj_test" });
-  const ok = async (argv, threadId) => {
-    const res = await cli(argv, threadId);
-    assert.equal(res.exitCode, 0, res.stderr);
-    return res.stdout;
-  };
-  const rpc = (method, input) => host.harness.behavior.callRpc(method, input);
 
   const added = await ok(["goal", "add", "Keep chat clean", "--title", "Keep chat clean"], "thr_chief");
   const goalId = Number(added.match(/O-(\d+)/)[1]);
@@ -135,49 +96,9 @@ test("goal lead quiet-turn state tracks leads, explicit briefs, and approval ask
 });
 
 test("Team messages setting: Hide filters Chief and lead team turns, Show displays them, routing never changes", async (t) => {
-  const threads = new Map();
-  const spawned = [];
-  const sent = [];
-  let host = createFakePluginHost({
-    pluginId: "bbot",
-    sdk: {
-      projects: { list: async () => [{ id: "proj_test", name: "Workspace", sources: [] }] },
-      providers: { list: async () => [] },
-      threads: {
-        get: async ({ threadId }) => {
-          const thread = threads.get(threadId);
-          if (!thread) throw Object.assign(new Error("missing"), { status: 404 });
-          return thread;
-        },
-        spawn: async (payload) => {
-          const thread = makeThreadResponse({ id: `thr_${spawned.length + 1}`, status: "idle", title: payload.title });
-          spawned.push({ thread, ...payload });
-          threads.set(thread.id, thread);
-          return thread;
-        },
-        send: async (message) => { sent.push(message); },
-        update: async () => {},
-        timeline: async () => ({ rows: [], timelinePage: { olderCursor: null } }),
-        events: { list: async () => [] },
-      },
-    },
+  const { host, threads, spawned, sent, cli, ok, rpc } = await bootTeam(t, plugin, {
+    emptyTimeline: true, threadExtras: false,
   });
-  t.after(async () => host.harness.lifecycle.dispose());
-  await plugin(host.bb);
-  const db = host.bb.storage.database();
-  for (const [key, id] of [["chiefThreadId", "thr_chief"], ["relayThreadId", "thr_relay"]]) {
-    threads.set(id, makeThreadResponse({ id, status: "idle" }));
-    db.prepare("INSERT INTO strings (key, value) VALUES (?, ?)").run(key, id);
-  }
-  host = await host.harness.lifecycle.reload(plugin);
-  host.bb.storage.database().prepare("UPDATE meta SET value = 0 WHERE key = 'chiefStale'").run();
-  const cli = (argv, threadId) => withReview(host, argv, { threadId, projectId: "proj_test" });
-  const ok = async (argv, threadId) => {
-    const res = await cli(argv, threadId);
-    assert.equal(res.exitCode, 0, res.stderr);
-    return res.stdout;
-  };
-  const rpc = (method, input) => host.harness.behavior.callRpc(method, input);
   threads.set("thr_bench", makeThreadResponse({ id: "thr_bench", status: "idle" }));
   host.bb.storage.database().prepare("UPDATE specialists SET desk_thread_id = ? WHERE handle = 'bench'").run("thr_bench");
 
@@ -266,35 +187,13 @@ test("the page filters only on Hide, refetches Chief and lead timelines whole on
 });
 
 test("a stored Goal offices value from before is ignored: no office opens and team turns stay hidden", async (t) => {
-  const spawned = [];
-  const threads = new Map();
-  const host = createFakePluginHost({
-    pluginId: "bbot",
-    settings: { goalOffices: "on" },
-    sdk: {
-      projects: { list: async () => [{ id: "proj_test", name: "Workspace", sources: [] }] },
-      providers: { list: async () => [] },
-      threads: {
-        get: async ({ threadId }) => {
-          const thread = threads.get(threadId);
-          if (!thread) throw Object.assign(new Error("missing"), { status: 404 });
-          return thread;
-        },
-        spawn: async (payload) => {
-          const thread = makeThreadResponse({ id: `thr_${spawned.length + 1}`, status: "idle", title: payload.title });
-          spawned.push({ thread, ...payload });
-          threads.set(thread.id, thread);
-          return thread;
-        },
-        send: async () => {},
-        update: async () => {},
-        timeline: async () => ({ rows: [], timelinePage: { olderCursor: null } }),
-        events: { list: async () => [] },
-      },
-    },
+  const { host, spawned } = await bootTeam(t, plugin, {
+    settings: { goalOffices: "on" }, pointers: false, threadExtras: false, resetChief: false,
+    threadSdk: () => ({
+      send: async () => {},
+      timeline: async () => ({ rows: [], timelinePage: { olderCursor: null } }),
+    }),
   });
-  t.after(async () => host.harness.lifecycle.dispose());
-  await plugin(host.bb);
   const added = await host.harness.behavior.runCli(["goal", "add", "Old setting", "--title", "Old setting"], { projectId: "proj_test" });
   assert.equal(added.exitCode, 0, added.stderr);
   const lead = added.stdout.match(/@thread:(\S+)/)[1];
@@ -305,57 +204,15 @@ test("a stored Goal offices value from before is ignored: no office opens and te
 });
 
 test("met goal leads stay in lead_quiet_state and can brief, while dropped goal leads are excluded", async (t) => {
-  const threads = new Map();
   const timelines = new Map();
-  const spawned = [];
-  const sent = [];
-
-  let host = createFakePluginHost({
-    pluginId: "bbot",
-    sdk: {
-      projects: { list: async () => [{ id: "proj_test", name: "Workspace", sources: [] }] },
-      providers: { list: async () => [] },
-      threads: {
-        get: async ({ threadId }) => {
-          const thread = threads.get(threadId);
-          if (!thread) throw Object.assign(new Error("missing"), { status: 404 });
-          return thread;
-        },
-        spawn: async (payload) => {
-          const thread = makeThreadResponse({ id: `thr_${spawned.length + 1}`, status: "idle", title: payload.title });
-          spawned.push({ thread, ...payload });
-          threads.set(thread.id, thread);
-          return thread;
-        },
-        send: async (message) => { sent.push(message); },
-        update: async () => {},
-        archive: async () => {},
-        timeline: async ({ threadId }) => ({
-          rows: timelines.get(threadId) ?? [],
-          timelinePage: { olderCursor: null },
-        }),
-        events: { list: async () => [{ seq: 10 }] },
-      },
-    },
+  const { threads, spawned, sent, live, cli, ok, rpc } = await bootTeam(t, plugin, {
+    threadExtras: false,
+    threadSdk: () => ({
+      archive: async () => {},
+      timeline: async ({ threadId }) => ({ rows: timelines.get(threadId) ?? [], timelinePage: { olderCursor: null } }),
+      events: { list: async () => [{ seq: 10 }] },
+    }),
   });
-  t.after(async () => host.harness.lifecycle.dispose());
-  await plugin(host.bb);
-  const db = host.bb.storage.database();
-  for (const [key, id] of [["chiefThreadId", "thr_chief"], ["relayThreadId", "thr_relay"]]) {
-    threads.set(id, makeThreadResponse({ id, status: "idle" }));
-    db.prepare("INSERT INTO strings (key, value) VALUES (?, ?)").run(key, id);
-  }
-  host = await host.harness.lifecycle.reload(plugin);
-  const live = host.bb.storage.database();
-  live.prepare("UPDATE meta SET value = 0 WHERE key = 'chiefStale'").run();
-  const cli = (argv, threadId) => withReview(host, argv, { threadId, projectId: "proj_test" });
-  const ok = async (argv, threadId) => {
-    const res = await cli(argv, threadId);
-    assert.equal(res.exitCode, 0, res.stderr);
-    return res.stdout;
-  };
-  const rpc = (method, input) => host.harness.behavior.callRpc(method, input);
-
   const metAdded = await ok(["goal", "add", "Finish search", "--title", "Finish search"], "thr_chief");
   const metId = Number(metAdded.match(/O-(\d+)/)[1]);
   const metLead = metAdded.match(/@thread:(\S+)/)[1];
@@ -398,58 +255,18 @@ test("met goal leads stay in lead_quiet_state and can brief, while dropped goal 
 });
 
 test("feedFrontTurn never forwards answers to @critic, including visible ones", async (t) => {
-  const threads = new Map();
   const timelines = new Map();
-  const spawned = [];
-  const sent = [];
-
   const firstPromptAt = Date.now() - 60_000;
-  let host = createFakePluginHost({
-    pluginId: "bbot",
-    sdk: {
-      projects: { list: async () => [{ id: "proj_test", name: "Workspace", sources: [] }] },
-      providers: { list: async () => [] },
-      threads: {
-        get: async ({ threadId }) => {
-          const thread = threads.get(threadId);
-          if (!thread) throw Object.assign(new Error("missing"), { status: 404 });
-          return thread;
-        },
-        spawn: async (payload) => {
-          const thread = makeThreadResponse({ id: `thr_${spawned.length + 1}`, status: "idle", title: payload.title });
-          spawned.push({ thread, ...payload });
-          threads.set(thread.id, thread);
-          return thread;
-        },
-        send: async (message) => { sent.push(message); },
-        update: async () => {},
-        timeline: async ({ threadId }) => ({
-          rows: timelines.get(threadId) ?? [],
-          timelinePage: { olderCursor: null },
-        }),
-        events: { list: async () => [{ seq: 10 }] },
-        promptHistory: async () => [{ createdAt: firstPromptAt, input: [{ type: "text", text: "Start the search" }] }],
-      },
-    },
+  const { host, threads, spawned, sent, live, ok } = await bootTeam(t, plugin, {
+    threadExtras: false,
+    threadSdk: () => ({
+      timeline: async ({ threadId }) => ({ rows: timelines.get(threadId) ?? [], timelinePage: { olderCursor: null } }),
+      events: { list: async () => [{ seq: 10 }] },
+      promptHistory: async () => [{ createdAt: firstPromptAt, input: [{ type: "text", text: "Start the search" }] }],
+    }),
   });
-  t.after(async () => host.harness.lifecycle.dispose());
-  await plugin(host.bb);
-  const db = host.bb.storage.database();
-  for (const [key, id] of [["chiefThreadId", "thr_chief"], ["relayThreadId", "thr_relay"]]) {
-    threads.set(id, makeThreadResponse({ id, status: "idle" }));
-    db.prepare("INSERT INTO strings (key, value) VALUES (?, ?)").run(key, id);
-  }
   threads.set("thr_critic", makeThreadResponse({ id: "thr_critic", status: "idle" }));
-  db.prepare("UPDATE specialists SET desk_thread_id = ? WHERE handle = 'critic'").run("thr_critic");
-  host = await host.harness.lifecycle.reload(plugin);
-  const live = host.bb.storage.database();
-  live.prepare("UPDATE meta SET value = 0 WHERE key = 'chiefStale'").run();
-  const ok = async (argv, threadId) => {
-    const res = await withReview(host, argv, { threadId, projectId: "proj_test" });
-    assert.equal(res.exitCode, 0, res.stderr);
-    return res.stdout;
-  };
-
+  live.prepare("UPDATE specialists SET desk_thread_id = ? WHERE handle = 'critic'").run("thr_critic");
   const added = await ok(["goal", "add", "Quiet critic feed", "--title", "Quiet critic feed"], "thr_chief");
   const lead = added.match(/@thread:(\S+)/)[1];
   // Prime criticSeenPromptAt with the user's initial turn.
